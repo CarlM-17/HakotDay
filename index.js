@@ -142,8 +142,17 @@ function appendValues(range, values) {
 let sheetsReady = false;
 async function ensureSheets() {
   if (sheetsReady) return;
-  const meta = await sheets('GET', '?fields=sheets.properties.title');
+  const meta = await sheets('GET', '?fields=sheets.properties(title,sheetId,gridProperties)');
   const titles = (meta.sheets || []).map(s => s.properties.title);
+  // HakotData must be at least ROW_COLS (A..AN) wide, or reads/writes of the Target columns fail
+  // with "exceeds grid limits". Widen it once if the tab is narrower.
+  const dataProps = (meta.sheets || []).map(s => s.properties).find(pr => pr.title === DATA_SHEET);
+  const dataCols = dataProps && dataProps.gridProperties ? dataProps.gridProperties.columnCount : ROW_COLS;
+  if (dataProps && dataCols < ROW_COLS) {
+    await sheets('POST', ':batchUpdate', {
+      requests: [{ appendDimension: { sheetId: dataProps.sheetId, dimension: 'COLUMNS', length: ROW_COLS - dataCols } }],
+    });
+  }
   const needed = [[USERS_SHEET, USER_HEADERS], [LOG_SHEET, LOG_HEADERS], [WL_SHEET, WL_HEADERS]].filter(([t]) => !titles.includes(t));
   if (needed.length) {
     await sheets('POST', ':batchUpdate', {
