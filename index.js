@@ -35,6 +35,9 @@ const WINDOWS = [
 // HakotData columns (0-based): A Date, B Area, C Store ID, D Store Name, E Sales LY, F TRX LY,
 // then each window takes 4 columns: Sales, TRX, Basket Size, VS LY  (G..AH)
 const NCOLS = 6 + WINDOWS.length * 4; // 34 -> A..AH
+// AI..AL = day TOTAL block; AM = Target Sales (encoded by the store manager), AN = VS Target (day total / target).
+const TARGET_COL = 38;
+const ROW_COLS = 40; // A..AN
 const winCol = i => 6 + i * 4;
 
 const USER_HEADERS = ['Email', 'PasswordHash', 'Name', 'StoreID', 'StoreName', 'Area', 'Role', 'CreatedAt',
@@ -158,6 +161,10 @@ async function ensureSheets() {
   if (idStr((tot[0] || [])[0]) !== 'TOTAL') {
     await putValues(DATA_SHEET + '!AI1:AL2', [['TOTAL', '', '', ''], ['Sales', 'TRX', 'Basket Size', 'VS LY']]);
   }
+  const tgt = await getValues(DATA_SHEET + '!AM1:AN2');
+  if (idStr((tgt[0] || [])[0]) !== 'TARGET') {
+    await putValues(DATA_SHEET + '!AM1:AN2', [['TARGET', ''], ['Target Sales', 'VS Target']]);
+  }
   sheetsReady = true;
 }
 
@@ -223,6 +230,7 @@ function cellsToRec(c, row) {
     storeName: idStr(c[3]),
     ly: num(c[4]),
     trxLy: num(c[5]),
+    target: num(c[TARGET_COL]),
     w: {},
   };
   WINDOWS.forEach((w, i) => { rec.w[w.key] = { sales: num(c[winCol(i)]), trx: num(c[winCol(i) + 1]) }; });
@@ -245,16 +253,18 @@ function recToCells(rec) {
     out.push(sales, trx, trx !== '' ? basketOf(sales, trx) : '', pctText(cumSales, rec.ly));
   });
   out.push(any ? cumSales : '', any ? cumTrx : '', any ? basketOf(cumSales, cumTrx) : '', any ? pctText(cumSales, rec.ly) : '');
+  const target = rec.target === undefined ? '' : rec.target;
+  out.push(target, any ? pctText(cumSales, target) : '');
   return out;
 }
 
 // Only rows with a real Date + Store ID are app data (skips area banner / sample rows).
 async function loadData() {
-  const rows = await getValues(DATA_SHEET + '!A' + DATA_FIRST_ROW + ':AH');
+  const rows = await getValues(DATA_SHEET + '!A' + DATA_FIRST_ROW + ':AN');
   const out = [];
   rows.forEach((r, i) => {
     const c = r.slice();
-    while (c.length < NCOLS) c.push('');
+    while (c.length < ROW_COLS) c.push('');
     const rec = cellsToRec(c, DATA_FIRST_ROW + i);
     if (rec.date && rec.storeId) out.push(rec);
   });
@@ -262,7 +272,7 @@ async function loadData() {
 }
 
 function publicRec(r) {
-  return { date: r.date, area: r.area, storeId: r.storeId, storeName: r.storeName, ly: r.ly, trxLy: r.trxLy, w: r.w };
+  return { date: r.date, area: r.area, storeId: r.storeId, storeName: r.storeName, ly: r.ly, trxLy: r.trxLy, target: r.target === undefined ? '' : r.target, w: r.w };
 }
 
 // ---------- Passwords & sessions ----------
@@ -590,19 +600,28 @@ app.post('/api/save', requireUser, wrap(async (req, res) => {
   const all = await loadData();
   const existing = all.find(r => r.date === date && r.storeId === storeId);
   const rec = existing || {
-    date, storeId, ly: '', trxLy: '', w: Object.fromEntries(WINDOWS.map(w => [w.key, { sales: '', trx: '' }])),
+    date, storeId, ly: '', trxLy: '', target: '', w: Object.fromEntries(WINDOWS.map(w => [w.key, { sales: '', trx: '' }])),
   };
   rec.area = store.area;
   rec.storeName = store.name;
-  let logEntry;
+  const logEntries = [];
 
-  if (req.body.ly) {
-    const sales = num(req.body.ly.sales), trx = num(req.body.ly.trx);
-    if (sales === '' || sales < 0 || trx === '' || trx < 0) {
-      return res.status(400).json({ error: 'Enter Sales Last Year and TRX Count LY (use 0 for new stores).' });
+  // Last-year figures and the day's sales target are saved from the same step (either or both).
+  if (req.body.ly || req.body.target !== undefined) {
+    if (req.body.ly) {
+      const sales = num(req.body.ly.sales), trx = num(req.body.ly.trx);
+      if (sales === '' || sales < 0 || trx === '' || trx < 0) {
+        return res.status(400).json({ error: 'Enter Sales Last Year and TRX Count LY (use 0 for new stores).' });
+      }
+      rec.ly = sales; rec.trxLy = Math.round(trx);
+      logEntries.push(['LY', sales, Math.round(trx)]);
     }
-    rec.ly = sales; rec.trxLy = Math.round(trx);
-    logEntry = ['LY', sales, Math.round(trx)];
+    if (req.body.target !== undefined) {
+      const t = num(req.body.target);
+      if (t === '' || t <= 0) return res.status(400).json({ error: 'Enter a sales target greater than 0.' });
+      rec.target = t;
+      logEntries.push(['Target', t, '']);
+    }
   } else if (req.body.window) {
     const key = idStr(req.body.window.key);
     const w = WINDOWS.find(x => x.key === key);
@@ -611,22 +630,22 @@ app.post('/api/save', requireUser, wrap(async (req, res) => {
     if (sales === '' || sales < 0) return res.status(400).json({ error: 'Enter a valid Sales amount.' });
     if (trx === '' || trx < 0) return res.status(400).json({ error: 'Enter a valid TRX count.' });
     rec.w[key] = { sales, trx: Math.round(trx) };
-    logEntry = [w.label, sales, Math.round(trx)];
+    logEntries.push([w.label, sales, Math.round(trx)]);
   } else {
     return res.status(400).json({ error: 'Nothing to save.' });
   }
 
   const cells = recToCells(rec);
   if (existing) {
-    await putValues(DATA_SHEET + '!A' + existing.row + ':AL' + existing.row, [cells]);
+    await putValues(DATA_SHEET + '!A' + existing.row + ':AN' + existing.row, [cells]);
   } else {
-    await appendValues(DATA_SHEET + '!A:AL', [cells]);
+    await appendValues(DATA_SHEET + '!A:AN', [cells]);
   }
   await ensureSheets();
-  await appendValues(LOG_SHEET + '!A:I', [[
+  await appendValues(LOG_SHEET + '!A:I', logEntries.map(e => [
     nowPH(), safeText(req.user.email), safeText(req.user.name), date, Number(storeId) || storeId,
-    safeText(store.name), logEntry[0], logEntry[1], logEntry[2],
-  ]]);
+    safeText(store.name), e[0], e[1], e[2],
+  ]));
   res.json({ rec: publicRec(rec) });
 }));
 
@@ -1000,7 +1019,10 @@ input[type="date"].input{min-width:150px}
 .meter{height:6px;border-radius:99px;background:var(--track);overflow:hidden}
 .meter i{display:block;height:100%;background:var(--series);border-radius:99px;transition:width .3s var(--ease)}
 .meter.done i{background:var(--good-fill)}
-@media (max-width:640px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kpi{padding:12px}.kpi-value{font-size:18px}.spark{display:none}.kpi-label{font-size:10.5px}}
+/* six-card dashboard row: 6 across, 3x2 on medium screens, 2x3 on phones */
+.kpis.k6{grid-template-columns:repeat(6,minmax(0,1fr))}
+@media (max-width:1280px){.kpis.k6{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:640px){.kpis,.kpis.k6{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kpis:not(.k6) .kpi:first-child{grid-column:1/-1}.kpi{padding:12px}.kpi-value{font-size:18px}.spark{display:none}.kpi-label{font-size:10.5px}}
 
 /* ================= Encode ================= */
 .encode-grid{display:grid;grid-template-columns:minmax(340px,430px) minmax(0,1fr);gap:16px;align-items:start}
@@ -1021,7 +1043,7 @@ input[type="date"].input{min-width:150px}
 .ly-box .sp{flex:1}
 .mini-l{display:block;font-size:11.5px;color:var(--text-3);font-weight:600}
 .mini-v{display:block;font-size:16px;font-weight:650;font-variant-numeric:tabular-nums}
-.preview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0}
+.preview{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:14px 0}
 .pv{background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-sm);padding:8px 10px;min-width:0}
 .pv small{display:block;font-size:11px;font-weight:600;color:var(--text-3);text-transform:uppercase;letter-spacing:.04em}
 .pv b{display:block;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1032,6 +1054,10 @@ input[type="date"].input{min-width:150px}
 .grid-charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}
 @media (max-width:1100px){.grid-charts{grid-template-columns:minmax(0,1fr)}}
 .chart{position:relative}
+.seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:var(--r-sm);overflow:hidden;flex:none}
+.seg-b{border:0;background:var(--surface);padding:6px 12px;font-size:12.5px;font-weight:600;color:var(--text-2);cursor:pointer}
+.seg-b+.seg-b{border-left:1px solid var(--border-strong)}
+.seg-b[aria-pressed="true"]{background:var(--primary);color:var(--primary-ink)}
 .plot{min-width:0}
 .plot svg{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y}
 .plot-scroll{max-height:360px;overflow:auto}
@@ -1307,7 +1333,8 @@ function agg(recs){
   });
   return o;
 }
-function soFar(recs){var s=0,t=0,sl=0,l=0,n=0;recs.forEach(function(r){var x=latest(r);if(x){n++;s+=x.sales;t+=x.trx;if(r.ly>0){sl+=x.sales;l+=r.ly}}});return {sales:n?s:'',trx:n?t:'',vs:l>0?sl/l:null}}
+// Day totals for a group; VS LY / VS Target compare only stores that have that base.
+function soFar(recs){var s=0,t=0,sl=0,l=0,st=0,tg=0,tgAll=0,n=0;recs.forEach(function(r){if(r.target>0)tgAll+=r.target;var x=latest(r);if(x){n++;s+=x.sales;t+=x.trx;if(r.ly>0){sl+=x.sales;l+=r.ly}if(r.target>0){st+=x.sales;tg+=r.target}}});return {sales:n?s:'',trx:n?t:'',vs:l>0?sl/l:null,target:tgAll||'',vt:tg>0?st/tg:null}}
 
 /* ================= API ================= */
 async function api(path,body,method){
@@ -1484,7 +1511,7 @@ function pwField(id,label,auto,help){return field({id:id,name:'password',label:l
 function renderAuth(){
   var login=S.authTab==='login';
   var h='<div class="auth"><aside class="auth-hero"><div class="brand">'+BRAND+'<div><div class="brand-name">Hakot Day</div><div class="brand-sub">Sales Monitoring</div></div></div>';
-  h+='<div class="hero-copy"><h1>Hour-by-hour store sales, measured against last year.</h1><ul class="hero-list"><li>'+icon('checkc')+'<span>Encode sales and transactions for each time slot; the day total adds up automatically</span></li><li>'+icon('checkc')+'<span>See performance against last year as the day unfolds</span></li><li>'+icon('checkc')+'<span>Give area managers and executives a live view of every store</span></li></ul></div><div class="hero-foot">Internal business system · Authorized users only</div></aside>';
+  h+='<div class="hero-copy"><h1>Hour-by-hour store sales, measured against target and last year.</h1><ul class="hero-list"><li>'+icon('checkc')+'<span>Encode sales and transactions for each time slot; the day total adds up automatically</span></li><li>'+icon('checkc')+'<span>Track achievement vs target and vs last year as the day unfolds</span></li><li>'+icon('checkc')+'<span>Give area managers and executives a live view of every store</span></li></ul></div><div class="hero-foot">Internal business system · Authorized users only</div></aside>';
   h+='<main class="auth-main"><div class="auth-card"><div class="auth-mobile-brand">'+BRAND+'<span>Hakot Day</span></div>';
   h+='<h1 class="auth-title">'+(login?'Sign in':'Create your account')+'</h1><p class="auth-sub">'+(login?'Use the email and password you registered with.':'New accounts are reviewed by an administrator before first sign-in.')+'</p>';
   h+='<div class="tabs auth-tabs" role="tablist" aria-label="Account"><button class="tab" role="tab" aria-selected="'+login+'" data-act="tab" data-t="login">Sign in</button><button class="tab" role="tab" aria-selected="'+(!login)+'" data-act="tab" data-t="signup">Create account</button></div>';
@@ -1508,8 +1535,8 @@ function renderEncode(){
   var h=pageHead('Encode Sales',esc(st?st.id+' · '+st.name:S.me.storeId+' · '+S.me.storeName)+' · '+esc(fmtDate(S.date)),dateCtl());
   if(S.loading){$('content').innerHTML=h+skelKpis(4)+'<div class="encode-grid">'+skelCard(420)+'<div class="chart-stack">'+skelCard(200)+skelCard(200)+'</div></div>';return}
   if(S.loadError){$('content').innerHTML=h+'<div class="card">'+errorBlock(S.loadError)+'</div>';return}
-  h+='<div class="kpis" id="kpis" role="region" aria-label="Day total versus last year"></div><div class="encode-grid"><section class="card" id="entry" aria-labelledby="entry-t"></section><div class="chart-stack">';
-  h+='<section class="card chart" id="chCum" aria-labelledby="chCum-t"><div class="card-h"><div><h2 class="card-t" id="chCum-t">Day total vs LY full day</h2><div class="card-s" id="chCum-s"></div></div></div><div class="card-b"><div class="plot"></div></div><div class="ctip" role="tooltip"></div></section>';
+  h+='<div class="kpis" id="kpis" role="region" aria-label="Day total versus target and last year"></div><div class="encode-grid"><section class="card" id="entry" aria-labelledby="entry-t"></section><div class="chart-stack">';
+  h+='<section class="card chart" id="chCum" aria-labelledby="chCum-t"><div class="card-h"><div><h2 class="card-t" id="chCum-t">Day total vs target &amp; LY</h2><div class="card-s" id="chCum-s"></div></div></div><div class="card-b"><div class="plot"></div></div><div class="ctip" role="tooltip"></div></section>';
   h+='<section class="card chart" id="chInc" aria-labelledby="chInc-t"><div class="card-h"><div><h2 class="card-t" id="chInc-t">Sales per time slot</h2><div class="card-s" id="chInc-s"></div></div></div><div class="card-b"><div class="plot"></div></div><div class="ctip" role="tooltip"></div></section>';
   h+='</div></div>';
   $('content').innerHTML=h;
@@ -1519,13 +1546,15 @@ function renderEncodeParts(){renderStoreKpis();renderEntry();renderStoreCharts()
 function renderStoreKpis(){
   var el=$('kpis');if(!el)return;
   var rec=currentRec(),pts=savedPoints(rec),last=pts[pts.length-1];
-  var ly=rec&&rec.ly!==''?rec.ly:0,trxLy=rec&&rec.trxLy!==''?rec.trxLy:0;
+  var ly=rec&&rec.ly!==''?rec.ly:0,trxLy=rec&&rec.trxLy!==''?rec.trxLy:0,tg=rec&&rec.target>0?rec.target:0;
   if(!last){
-    el.innerHTML=kpi({label:'Total sales',value:'—',foot:'No time slot saved yet'})+kpi({label:'VS LY · full day',value:'—',foot:ly>0?'LY '+peso(ly):'Enter last year to compare'})+kpi({label:'Total transactions',value:'—',foot:trxLy>0?'LY '+int(trxLy):'—'})+kpi({label:'Basket size',value:'—',foot:'—'});
+    el.innerHTML=kpi({label:'Total sales',value:'—',foot:'No time slot saved yet'})+kpi({label:'VS Target',value:'—',foot:tg>0?'Target '+peso(tg):'Enter the target to compare'})+kpi({label:'VS LY · full day',value:'—',foot:ly>0?'LY '+peso(ly):'Enter last year to compare'})+kpi({label:'Total transactions',value:'—',foot:trxLy>0?'LY '+int(trxLy):'—'})+kpi({label:'Basket size',value:'—',foot:'—'});
     return;
   }
   var tot=latest(rec);
   var h=kpi({label:'Total sales',value:peso(tot.sales),foot:tot.n+' of '+WINS.length+' slots · latest '+esc(SHORT[tot.k]),spark:sparkline(pts.map(function(p){return p.cum}))});
+  if(tg>0){var pt=tot.sales/tg,gt=tg-tot.sales;h+=kpi({label:'VS Target',value:pct(pt),meter:meterHtml(pt,'Percent of sales target achieved'),foot:'<span>Target '+cpeso(tg)+'</span>'+(pt>=1?'<span class="badge success">'+icon('check')+'Achieved</span><span>+'+peso(-gt)+'</span>':'<span>· '+peso(gt)+' to go</span>')})}
+  else h+=kpi({label:'VS Target',value:'—',foot:'Enter the target to compare'});
   if(ly>0){var p=tot.sales/ly,gap=ly-tot.sales;h+=kpi({label:'VS LY · full day',value:pct(p),meter:meterHtml(p,'Percent of last year full-day sales'),foot:'<span>LY '+cpeso(ly)+'</span>'+(p>=1?'<span class="badge success">'+icon('check')+'Beat LY</span><span>by '+peso(-gap)+'</span>':'<span>· '+peso(gap)+' to go</span>')})}
   else h+=kpi({label:'VS LY · full day',value:'—',foot:'Enter last year to compare'});
   h+=kpi({label:'Total transactions',value:int(tot.trx),foot:trxLy>0?'<span>'+pct(tot.trx/trxLy)+' of LY ('+int(trxLy)+')</span>':'LY TRX not set'});
@@ -1535,17 +1564,18 @@ function renderStoreKpis(){
 }
 function renderEntry(){
   var el=$('entry');if(!el)return;
-  var rec=currentRec(),lySet=!!rec&&rec.ly!=='',nx=nextWin(rec);
+  var rec=currentRec(),lySet=!!rec&&rec.ly!=='',tgSet=!!rec&&rec.target>0,nx=nextWin(rec);
   if(!S.win)S.win=nx||'FINAL';
   var saved=rec?WINS.filter(function(w){return rec.w[w.k].sales!==''}).length:0;
   var cur=rec?rec.w[S.win]:{sales:'',trx:''},editing=cur.sales!=='';
   var h='<div class="card-h"><div><h2 class="card-t" id="entry-t">Encode sales</h2><div class="card-s">Sales per time slot for '+esc(fmtDateShort(S.date))+'</div></div><span class="badge '+(saved===WINS.length?'success':saved?'info':'')+'">'+saved+' of '+WINS.length+' saved</span></div>';
-  h+='<div class="sec"><div class="sec-t"><span>Last year · same day</span>'+(lySet?'<span class="badge success">'+icon('check')+'Saved</span>':'<span class="badge warning">Needed for VS LY</span>')+'</div>';
-  if(!lySet||S.editLY){
-    h+='<div class="grid-2">'+field({id:'fLySales',label:'Sales last year',val:lySet?rec.ly:'',req:true,money:true,mode:'decimal'})+field({id:'fLyTrx',label:'TRX count last year',val:lySet?rec.trxLy:'',req:true,mode:'numeric'})+'</div>';
-    h+='<p class="help">Enter 0 for new stores. You can add or change this at any time.</p><div class="row-actions"><button class="btn btn-primary" data-act="saveLY">'+icon('check')+'Save last year</button>'+(S.editLY?'<button class="btn btn-ghost" data-act="cancelLY">Cancel</button>':'')+'</div>';
+  h+='<div class="sec"><div class="sec-t"><span>Target &amp; last year</span>'+(lySet&&tgSet?'<span class="badge success">'+icon('check')+'Saved</span>':'<span class="badge warning">Needed for VS Target &amp; VS LY</span>')+'</div>';
+  if(!lySet||!tgSet||S.editLY){
+    h+=field({id:'fTarget',label:'Sales target for the day',val:tgSet?rec.target:'',req:true,money:true,mode:'decimal',help:'The day\u2019s sales target set for your store.'});
+    h+='<div class="grid-2 mt">'+field({id:'fLySales',label:'Sales last year',val:lySet?rec.ly:'',req:true,money:true,mode:'decimal'})+field({id:'fLyTrx',label:'TRX count last year',val:lySet?rec.trxLy:'',req:true,mode:'numeric'})+'</div>';
+    h+='<p class="help">Last year: enter 0 for new stores. You can change these at any time.</p><div class="row-actions"><button class="btn btn-primary" data-act="saveLY">'+icon('check')+'Save target &amp; last year</button>'+(S.editLY?'<button class="btn btn-ghost" data-act="cancelLY">Cancel</button>':'')+'</div>';
   }else{
-    h+='<div class="ly-box"><div><span class="mini-l">Sales LY</span><span class="mini-v">'+peso(rec.ly)+'</span></div><div><span class="mini-l">TRX LY</span><span class="mini-v">'+int(rec.trxLy)+'</span></div><div class="sp"></div><button class="btn btn-ghost btn-sm" data-act="editLY" aria-label="Edit last year figures">'+icon('edit')+'Edit</button></div>';
+    h+='<div class="ly-box"><div><span class="mini-l">Target</span><span class="mini-v">'+peso(rec.target)+'</span></div><div><span class="mini-l">Sales LY</span><span class="mini-v">'+peso(rec.ly)+'</span></div><div><span class="mini-l">TRX LY</span><span class="mini-v">'+int(rec.trxLy)+'</span></div><div class="sp"></div><button class="btn btn-ghost btn-sm" data-act="editLY" aria-label="Edit target and last year figures">'+icon('edit')+'Edit</button></div>';
   }
   h+='</div><div class="sec"><div class="sec-t"><span id="slotL">Time slot</span><span class="sec-note">Enter each slot’s own sales · select a saved slot to correct it</span></div><div class="slots" role="radiogroup" aria-labelledby="slotL">';
   WINS.forEach(function(w){
@@ -1560,20 +1590,22 @@ function renderEntry(){
 }
 function updatePreview(){
   var el=$('preview');if(!el)return;
-  var rec=currentRec(),ly=rec?rec.ly:'';
+  var rec=currentRec(),ly=rec?rec.ly:'',tg=rec&&rec.target>0?rec.target:0;
   var s=num($('fSales')?$('fSales').value:''),t=num($('fTrx')?$('fTrx').value:'');
   // Day total if this slot is saved with the typed figures: other saved slots + this entry.
   var others=0;if(rec)WINS.forEach(function(w){var v=rec.w[w.k];if(w.k!==S.win&&v.sales!=='')others+=v.sales});
   var total=s===''?null:others+s,v=total!=null&&ly>0?total/ly:null,b=basket(s,t);
   var h='<div class="pv"><small>Slot basket</small><b>'+(b==null?'—':peso(b))+'</b></div>';
   h+='<div class="pv"><small>Day total</small><b>'+(total==null?(others?peso(others):'—'):peso(total))+'</b></div>';
+  var vt=total!=null&&tg>0?total/tg:null;
+  h+='<div class="pv"><small>VS Target</small><b class="'+(vt!=null&&vt>=1?'pos':'')+'">'+(vt==null?'—':pct(vt))+'</b></div>';
   h+='<div class="pv"><small>VS LY (total)</small><b class="'+(v!=null&&v>=1?'pos':'')+'">'+(v==null?'—':pct(v))+'</b></div>';
   el.innerHTML=h;
 }
 function renderStoreCharts(){
   var a=$('chCum'),b=$('chInc');if(!a||!b)return;
-  var rec=currentRec(),pts=savedPoints(rec),ly=rec&&rec.ly!==''?rec.ly:0;
-  $('chCum-s').textContent=ly>0?'Running day total (sum of slots) · horizontal line marks LY full-day total':'Running day total (sum of slots)';
+  var rec=currentRec(),pts=savedPoints(rec),ly=rec&&rec.ly!==''?rec.ly:0,tg=rec&&rec.target>0?rec.target:0;
+  $('chCum-s').textContent='Running day total (sum of slots)'+(tg>0?' · dashed line = target':'')+(ly>0?' · solid line = LY full day':'');
   if(!pts.length){
     $('chInc-s').textContent='Each time slot\u2019s own sales';
     [a,b].forEach(function(x){x.querySelector('.plot').innerHTML=stateBlock('trend','No data yet','Charts appear after the first time slot is saved.')});
@@ -1581,7 +1613,7 @@ function renderStoreCharts(){
   }
   var peak=pts.reduce(function(m,x){return x.sales>m.sales?x:m},pts[0]);
   $('chInc-s').textContent='Peak slot: '+peak.l+' ('+peso(peak.sales)+')';
-  drawCum(a,pts,ly);drawInc(b,pts);
+  drawCum(a,pts,ly,tg);drawInc(b,pts);
 }
 
 /* ================= Charts ================= */
@@ -1599,10 +1631,11 @@ function bindHits(box,onHit){
 }
 function relPos(box,plot,svgX,svgY,W){var k=plot.clientWidth/W,pr=plot.getBoundingClientRect(),br=box.getBoundingClientRect();return [pr.left-br.left+svgX*k-plot.scrollLeft,pr.top-br.top+svgY*k-plot.scrollTop]}
 function axisY(L,R,W,y,v,label){return '<line x1="'+L+'" x2="'+(W-R)+'" y1="'+y+'" y2="'+y+'" stroke="var(--grid)" stroke-width="1"/><text x="'+(L-8)+'" y="'+(y+4)+'" text-anchor="end" font-size="11" fill="var(--text-3)">'+label+'</text>'}
-function drawCum(box,pts,ly){
+function drawCum(box,pts,ly,tg){
+  tg=tg||0;
   var plot=box.querySelector('.plot'),n=WINS.length;
   var W=Math.max(280,plot.clientWidth),H=220,L=52,R=14,T=22,B=28,pw=W-L-R,ph=H-T-B;
-  var maxV=Math.max(ly,pts.reduce(function(m,p){return Math.max(m,p.cum)},0))*1.08||1;
+  var maxV=Math.max(ly,tg,pts.reduce(function(m,p){return Math.max(m,p.cum)},0))*1.08||1;
   var st=niceStep(maxV,4),top=Math.ceil(maxV/st)*st;
   function x(i){return L+pw*i/(n-1)}
   function y(v){return T+ph*(1-v/top)}
@@ -1611,13 +1644,16 @@ function drawCum(box,pts,ly){
   s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+y(0)+'" y2="'+y(0)+'" stroke="var(--axis)" stroke-width="1"/><text x="'+(L-8)+'" y="'+(y(0)+4)+'" text-anchor="end" font-size="11" fill="var(--text-3)">0</text>';
   WINS.forEach(function(w,i){s+='<text x="'+x(i)+'" y="'+(H-8)+'" text-anchor="middle" font-size="11" fill="var(--text-3)">'+SHORT[w.k]+'</text>'});
   if(ly>0)s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+y(ly)+'" y2="'+y(ly)+'" stroke="var(--text-2)" stroke-opacity=".7" stroke-width="1.5"/><text x="'+(W-R)+'" y="'+(y(ly)-6)+'" text-anchor="end" font-size="11" font-weight="600" fill="var(--text-2)">LY full day '+cpeso(ly)+'</text>';
+  // Target: dashed reference line, label on the left so it never collides with the LY label on the right.
+  if(tg>0)s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+y(tg)+'" y2="'+y(tg)+'" stroke="var(--text)" stroke-opacity=".85" stroke-width="1.5" stroke-dasharray="6 4"/><text x="'+(L+6)+'" y="'+(y(tg)-6)+'" text-anchor="start" font-size="11" font-weight="700" fill="var(--text)">Target '+cpeso(tg)+'</text>';
   s+='<line class="xh" x1="0" x2="0" y1="'+T+'" y2="'+y(0)+'" stroke="var(--text-3)" stroke-width="1" visibility="hidden"/>';
   var line=pts.map(function(p){return x(p.i)+','+y(p.cum)});
   if(pts.length>1)s+='<path d="M'+x(pts[0].i)+','+y(0)+' L'+line.join(' L')+' L'+x(pts[pts.length-1].i)+','+y(0)+' Z" fill="var(--series-wash)"/>';
   s+='<polyline points="'+line.join(' ')+'" fill="none" stroke="var(--series)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
   pts.forEach(function(p){s+='<circle cx="'+x(p.i)+'" cy="'+y(p.cum)+'" r="4" fill="var(--series)" stroke="var(--surface)" stroke-width="2"/>'});
-  var e=pts[pts.length-1],ex=x(e.i),ey=y(e.cum),lab=compact(e.cum)+(ly>0?' · '+pct(e.cum/ly):'');
-  var anchor=e.i>=n-2?'end':'start',lx=anchor==='end'?ex-8:ex+8,lyPos=ly>0&&Math.abs(ey-y(ly))<18?ey+18:ey-10;
+  var e=pts[pts.length-1],ex=x(e.i),ey=y(e.cum),lab=compact(e.cum)+(tg>0?' · '+pct(e.cum/tg)+' of target':ly>0?' · '+pct(e.cum/ly)+' of LY':'');
+  var near=function(v){return v>0&&Math.abs(ey-y(v))<18};
+  var anchor=e.i>=n-2?'end':'start',lx=anchor==='end'?ex-8:ex+8,lyPos=near(ly)||near(tg)?ey+18:ey-10;
   s+='<text x="'+lx+'" y="'+lyPos+'" text-anchor="'+anchor+'" font-size="12" font-weight="700" fill="var(--text)">'+lab+'</text>';
   var cw=pw/(n-1);
   WINS.forEach(function(w,i){s+='<rect data-hit="'+i+'" x="'+(x(i)-cw/2)+'" y="'+T+'" width="'+cw+'" height="'+ph+'" fill="transparent"/>'});
@@ -1626,7 +1662,7 @@ function drawCum(box,pts,ly){
   bindHits(box,function(i){
     var xh=box.querySelector('.xh');xh.setAttribute('x1',x(i));xh.setAttribute('x2',x(i));xh.setAttribute('visibility','visible');
     var p=byI[i],pos=relPos(box,plot,x(i),p?y(p.cum):T+ph/2,W);
-    var html=p?'<b>'+esc(p.l)+'</b>Slot sales '+peso(p.sales)+'<br>Slot TRX '+int(p.trx)+'<br>Day total '+peso(p.cum)+(ly>0?'<br>VS LY (total) '+pct(p.cum/ly):''):'<b>'+esc(WINS[i].l)+'</b>Not encoded yet';
+    var html=p?'<b>'+esc(p.l)+'</b>Slot sales '+peso(p.sales)+'<br>Slot TRX '+int(p.trx)+'<br>Day total '+peso(p.cum)+(tg>0?'<br>VS Target '+pct(p.cum/tg):'')+(ly>0?'<br>VS LY (total) '+pct(p.cum/ly):''):'<b>'+esc(WINS[i].l)+'</b>Not encoded yet';
     showTip(box,html,pos[0],pos[1]);
   });
 }
@@ -1655,13 +1691,14 @@ function drawInc(box,pts){
     showTip(box,p?'<b>'+esc(p.l)+'</b>Slot sales '+peso(p.sales)+'<br>Slot TRX '+int(p.trx)+(p.trx>0?'<br>Slot basket '+peso(p.sales/p.trx):'')+(total>0?'<br>'+(p.sales/total*100).toFixed(1)+'% of day total':''):'<b>'+esc(WINS[i].l)+'</b>Not encoded yet',pos[0],pos[1]);
   });
 }
-function drawRank(box,items){
+function drawRank(box,items,refLabel){
+  refLabel=refLabel||'LY';
   var plot=box.querySelector('.plot');
   var W=Math.max(300,plot.clientWidth),rowH=26,T=24,B=6,L=Math.round(Math.min(170,Math.max(104,W*0.3))),R=62,pw=W-L-R,H=T+items.length*rowH+B;
   var maxV=Math.max(1,items.reduce(function(m,x){return Math.max(m,x.vs)},0))*1.04,step=maxV>2.2?0.5:0.25;
   function x(v){return L+pw*v/maxV}
-  var s='<svg viewBox="0 0 '+W+' '+H+'" width="'+W+'" height="'+H+'" role="img" aria-label="Day total as a percent of last-year full-day sales, by store">';
-  for(var v=0;v<=maxV+1e-6;v+=step){var gx=x(v),is100=Math.abs(v-1)<1e-9;s+='<line x1="'+gx+'" x2="'+gx+'" y1="'+(T-4)+'" y2="'+(H-B)+'" stroke="'+(is100?'var(--text-2)':'var(--grid)')+'" stroke-opacity="'+(is100?.7:1)+'" stroke-width="'+(is100?1.5:1)+'"/><text x="'+gx+'" y="'+(T-10)+'" text-anchor="middle" font-size="11" '+(is100?'font-weight="700" fill="var(--text-2)">100% LY':'fill="var(--text-3)">'+Math.round(v*100)+'%')+'</text>'}
+  var s='<svg viewBox="0 0 '+W+' '+H+'" width="'+W+'" height="'+H+'" role="img" aria-label="Day total as a percent of '+(refLabel==='LY'?'last-year full-day sales':'the sales target')+', by store">';
+  for(var v=0;v<=maxV+1e-6;v+=step){var gx=x(v),is100=Math.abs(v-1)<1e-9;s+='<line x1="'+gx+'" x2="'+gx+'" y1="'+(T-4)+'" y2="'+(H-B)+'" stroke="'+(is100?'var(--text-2)':'var(--grid)')+'" stroke-opacity="'+(is100?.7:1)+'" stroke-width="'+(is100?1.5:1)+'"/><text x="'+gx+'" y="'+(T-10)+'" text-anchor="middle" font-size="11" '+(is100?'font-weight="700" fill="var(--text-2)">100% '+refLabel:'fill="var(--text-3)">'+Math.round(v*100)+'%')+'</text>'}
   var maxChars=Math.floor((L-14)/6.6);
   items.forEach(function(it,i){
     var cy=T+i*rowH+rowH/2,bh=12,x0=x(0),x1=Math.max(x0+1,x(it.vs)),r=Math.min(4,(x1-x0)/2);
@@ -1674,7 +1711,7 @@ function drawRank(box,items){
   plot.innerHTML=s+'</svg>';
   bindHits(box,function(i){
     var it=items[i],pos=relPos(box,plot,Math.min(x(it.vs),W-R),T+i*rowH+4,W);
-    showTip(box,'<b>'+esc(it.name)+' ('+esc(it.id)+')</b>'+esc(it.area)+'<br>Latest slot: '+esc(it.last.l)+'<br>Total sales '+peso(it.sales)+'<br>LY full day '+peso(it.ly)+'<br>VS LY '+pct(it.vs),pos[0],pos[1]);
+    showTip(box,'<b>'+esc(it.name)+' ('+esc(it.id)+')</b>'+esc(it.area)+'<br>Latest slot: '+esc(it.last.l)+'<br>Total sales '+peso(it.sales)+'<br>'+(refLabel==='LY'?'LY full day ':'Target ')+peso(it.base)+'<br>VS '+(refLabel==='LY'?'LY ':'Target ')+pct(it.vs),pos[0],pos[1]);
   });
 }
 function drawReport(box,counts,total){
@@ -1725,11 +1762,13 @@ function sortVal(row,key){
   if(key==='sofar')return row.l?row.l.sales:NEG;
   if(key==='sotrx')return row.l?row.l.trx:NEG;
   if(key==='vs')return row.vs==null?NEG:row.vs;
+  if(key==='target')return row.r.target>0?row.r.target:NEG;
+  if(key==='vt')return row.vt==null?NEG:row.vt;
   if(key.indexOf('w:')===0){var p=key.split(':'),v=recWin(row.r,p[1])[p[2]];return v===''||v==null?NEG:v}
   return 0;
 }
 function sortRows(rows,st){if(!st.key)return rows;return rows.slice().sort(function(a,b){var x=sortVal(a,st.key),y=sortVal(b,st.key);return (x<y?-1:x>y?1:0)*st.dir})}
-function rowOf(s,r){var rec=r||blankRec(s),l=latest(r);return {s:s,r:rec,has:!!r,l:l,status:storeStatus(r),vs:l&&rec.ly>0?l.sales/rec.ly:null}}
+function rowOf(s,r){var rec=r||blankRec(s),l=latest(r);return {s:s,r:rec,has:!!r,l:l,status:storeStatus(r),vs:l&&rec.ly>0?l.sales/rec.ly:null,vt:l&&rec.target>0?l.sales/rec.target:null}}
 function downloadCsv(name,rows){
   var csv=rows.map(function(r){return r.map(function(v){v=v==null?'':String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}).join(',')}).join('\r\n');
   var a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['﻿'+csv],{type:'text/csv;charset=utf-8'}));a.download=name;document.body.appendChild(a);a.click();
@@ -1750,7 +1789,7 @@ function histRows(){
   var q=S.histQ.trim().toLowerCase();
   return S.rows.filter(function(r){return !q||(r.date+' '+fmtDate(r.date)+' '+fmtDateShort(r.date)).toLowerCase().indexOf(q)>=0})
     .map(function(r){return {s:{id:r.storeId,name:r.storeName},r:r,has:true,l:latest(r),status:storeStatus(r),vs:null}})
-    .map(function(x){x.vs=x.l&&x.r.ly>0?x.l.sales/x.r.ly:null;return x});
+    .map(function(x){x.vs=x.l&&x.r.ly>0?x.l.sales/x.r.ly:null;x.vt=x.l&&x.r.target>0?x.l.sales/x.r.target:null;return x});
 }
 function renderHistTable(){
   var el=$('histBody');if(!el)return;
@@ -1761,16 +1800,16 @@ function renderHistTable(){
   var st=S.hsort,a='hsort',wh=winHeads(st,a);
   var h='<div class="table-wrap"><table class="dt'+(PREF.density==='compact'?' dense':'')+'"><caption class="sr-only">Hakot Day sales history by date and time slot</caption><thead><tr>';
   h+=sortTh('date','Date',st,a,'l frz solo',' rowspan="2"')+sortTh('status','Status',st,a,'l',' rowspan="2"')+sortTh('ly','Sales LY',st,a,'',' rowspan="2"')+sortTh('trxLy','TRX LY',st,a,'',' rowspan="2"');
-  h+='<th scope="colgroup" colspan="4" class="gs">Day total</th>'+wh[0]+'</tr><tr class="r2">'+sortTh('latest','Latest slot',st,a,'gs')+sortTh('sofar','Total sales',st,a)+sortTh('sotrx','Total TRX',st,a)+sortTh('vs','VS LY',st,a)+wh[1]+'</tr></thead><tbody>';
+  h+='<th scope="colgroup" colspan="6" class="gs">Day total</th>'+wh[0]+'</tr><tr class="r2">'+sortTh('latest','Latest slot',st,a,'gs')+sortTh('sofar','Total sales',st,a)+sortTh('sotrx','Total TRX',st,a)+sortTh('vs','VS LY',st,a)+sortTh('target','Target',st,a)+sortTh('vt','VS Target',st,a)+wh[1]+'</tr></thead><tbody>';
   rows.forEach(function(x){
-    h+='<tr class="clickable'+(x.r.date===S.date?' cur':'')+'" data-act="pickDate" data-d="'+esc(x.r.date)+'" tabindex="0" aria-label="Open '+esc(fmtDate(x.r.date))+'"><td class="l frz solo">'+esc(fmtDateShort(x.r.date))+'</td><td class="l">'+statusBadge(x.status)+'</td><td>'+money(x.r.ly)+'</td><td>'+int(x.r.trxLy)+'</td><td class="gs">'+slotBadge(x.l)+'</td><td>'+(x.l?money(x.l.sales):'')+'</td><td>'+(x.l?int(x.l.trx):'')+'</td><td>'+vsCell(x.vs)+'</td>'+recWinCells(x.r)+'</tr>';
+    h+='<tr class="clickable'+(x.r.date===S.date?' cur':'')+'" data-act="pickDate" data-d="'+esc(x.r.date)+'" tabindex="0" aria-label="Open '+esc(fmtDate(x.r.date))+'"><td class="l frz solo">'+esc(fmtDateShort(x.r.date))+'</td><td class="l">'+statusBadge(x.status)+'</td><td>'+money(x.r.ly)+'</td><td>'+int(x.r.trxLy)+'</td><td class="gs">'+slotBadge(x.l)+'</td><td>'+(x.l?money(x.l.sales):'')+'</td><td>'+(x.l?int(x.l.trx):'')+'</td><td>'+vsCell(x.vs)+'</td><td>'+money(x.r.target)+'</td><td>'+vsCell(x.vt)+'</td>'+recWinCells(x.r)+'</tr>';
   });
   el.innerHTML=h+'</tbody></table></div><div class="table-foot"><span>Select a row to open that date in Encode Sales.</span><span>Showing '+rows.length+' of '+total+'</span></div>';
 }
 function exportHist(){
   var rows=sortRows(histRows(),S.hsort);if(!rows.length){toast('Nothing to export for the current search.','warning');return}
-  var out=[csvHead(['Date','Store ID','Store','Status','Sales LY','TRX LY','Latest slot','Total sales','Total TRX','VS LY total %'])];
-  rows.forEach(function(x){out.push([x.r.date,x.r.storeId,x.r.storeName,STORE_STATUS[x.status].l,x.r.ly,x.r.trxLy,x.l?x.l.l:'',x.l?x.l.sales:'',x.l?x.l.trx:'',x.vs==null?'':(x.vs*100).toFixed(2)].concat(csvWins(x.r)))});
+  var out=[csvHead(['Date','Store ID','Store','Status','Sales LY','TRX LY','Latest slot','Total sales','Total TRX','VS LY total %','Target','VS Target %'])];
+  rows.forEach(function(x){out.push([x.r.date,x.r.storeId,x.r.storeName,STORE_STATUS[x.status].l,x.r.ly,x.r.trxLy,x.l?x.l.l:'',x.l?x.l.sales:'',x.l?x.l.trx:'',x.vs==null?'':(x.vs*100).toFixed(2),x.r.target,x.vt==null?'':(x.vt*100).toFixed(2)].concat(csvWins(x.r)))});
   downloadCsv('hakot-day-history-'+S.me.storeId+'.csv',out);
 }
 
@@ -1804,12 +1843,12 @@ function renderDashboard(){
 function syncFilterUi(){var n=activeFilters(),b=$('clearF');if(b){b.hidden=!n;$('fCount').textContent=n}var al=$('areaLbl');if(al){var sel=S.f.areas;al.textContent=!sel.length?'All':sel.length===1?sel[0]:sel.length+' selected'}}
 function renderDashBody(){
   var el=$('dashBody');if(!el)return;syncFilterUi();
-  if(S.loading){el.innerHTML=skelKpis(5)+'<div class="grid-charts">'+skelCard(220)+skelCard(220)+'</div>'+skelTable(7);return}
+  if(S.loading){el.innerHTML=skelKpis(6)+'<div class="grid-charts">'+skelCard(220)+skelCard(220)+'</div>'+skelTable(7);return}
   if(S.loadError){el.innerHTML='<div class="card">'+errorBlock(S.loadError)+'</div>';return}
   var stores=filteredStores();
   if(!stores.length){el.innerHTML='<div class="card">'+stateBlock('filter','No stores match the selected filters','Try a different area, status, or search term.','<button class="btn" data-act="clear-filters">'+icon('x')+'Clear filters</button>')+'</div>';return}
-  var h='<div class="kpis" id="kpis" role="region" aria-label="Key figures"></div><div class="grid-charts">';
-  h+='<section class="card chart" id="chRank" aria-labelledby="chRank-t"><div class="card-h"><div><h2 class="card-t" id="chRank-t">VS LY by store</h2><div class="card-s">Day total as a share of LY full-day sales · ranked</div></div></div><div class="card-b"><div class="plot plot-scroll"></div></div><div class="ctip" role="tooltip"></div></section>';
+  var h='<div class="kpis k6" id="kpis" role="region" aria-label="Key figures"></div><div class="grid-charts">';
+  h+='<section class="card chart" id="chRank" aria-labelledby="chRank-t"><div class="card-h"><div><h2 class="card-t" id="chRank-t">Achievement by store</h2><div class="card-s" id="chRank-s"></div></div><div class="seg" role="group" aria-label="Rank stores by"><button class="seg-b" data-act="rank" data-k="target" id="rk-target">VS Target</button><button class="seg-b" data-act="rank" data-k="ly" id="rk-ly">VS LY</button></div></div><div class="card-b"><div class="plot plot-scroll"></div></div><div class="ctip" role="tooltip"></div></section>';
   h+='<section class="card chart" id="chRep" aria-labelledby="chRep-t"><div class="card-h"><div><h2 class="card-t" id="chRep-t">Reporting by time slot</h2><div class="card-s">Stores that have encoded each slot</div></div></div><div class="card-b"><div class="plot"></div></div><div class="ctip" role="tooltip"></div></section></div>';
   h+='<section class="card"><div class="card-h toolbar"><div><h2 class="card-t">Store detail</h2><div class="card-s" id="dashCount"></div></div><div class="tools">'+densityBtn()+colsMenu(true)+'</div></div><div id="dashTable"></div></section>';
   el.innerHTML=h;
@@ -1817,11 +1856,13 @@ function renderDashBody(){
 }
 function renderDashKpis(stores){
   var el=$('kpis');if(!el)return;var byId=byIdMap(),n=stores.length;
-  var started=0,finals=0,sales=0,salesLyBase=0,ly=0,trx=0,trxBase=0,trxLy=0,bLy=0,bTrxLy=0;
-  stores.forEach(function(s){var r=byId[s.id],l=latest(r);if(!l)return;started++;if(r.w.FINAL.sales!=='')finals++;sales+=l.sales;trx+=l.trx||0;
+  var started=0,finals=0,sales=0,salesLyBase=0,ly=0,trx=0,trxBase=0,trxLy=0,bLy=0,bTrxLy=0,salesTgBase=0,tgSum=0,tgStores=0;
+  stores.forEach(function(s){var r=byId[s.id];if(r&&r.target>0)tgStores++;var l=latest(r);if(!l)return;started++;if(r.w.FINAL.sales!=='')finals++;sales+=l.sales;trx+=l.trx||0;
+    if(r.target>0){salesTgBase+=l.sales;tgSum+=r.target}
     if(r.ly>0){salesLyBase+=l.sales;ly+=r.ly}if(r.trxLy>0){trxBase+=l.trx||0;trxLy+=r.trxLy}if(r.ly>0&&r.trxLy>0){bLy+=r.ly;bTrxLy+=r.trxLy}});
-  var vs=ly>0?salesLyBase/ly:null,bk=trx>0?sales/trx:null,bkLy=bTrxLy>0?bLy/bTrxLy:null;
+  var vs=ly>0?salesLyBase/ly:null,vt=tgSum>0?salesTgBase/tgSum:null,bk=trx>0?sales/trx:null,bkLy=bTrxLy>0?bLy/bTrxLy:null;
   var h=kpi({label:'Total sales',value:started?cpeso(sales):'—',title:started?peso(sales):'',foot:started?started+' store'+(started===1?'':'s')+' reporting':'No store has encoded yet'});
+  h+=kpi({label:'VS Target',value:vt==null?'—':pct(vt),meter:vt==null?'':meterHtml(vt,'Day total as percent of sales target'),title:vt==null?'':peso(salesTgBase)+' of target '+peso(tgSum),foot:vt==null?(tgStores?'Needs at least one slot':'No store has entered a target'):'<span>'+cpeso(salesTgBase)+' of '+cpeso(tgSum)+'</span>'+(vt>=1?'<span class="badge success">'+icon('check')+'Achieved</span>':'<span>· '+cpeso(tgSum-salesTgBase)+' to go</span>')});
   h+=kpi({label:'VS LY (total)',value:vs==null?'—':pct(vs),meter:vs==null?'':meterHtml(vs,'Day total as percent of last year full-day sales'),title:vs==null?'':peso(salesLyBase)+' of LY '+peso(ly),foot:vs==null?'Needs LY and at least one slot':'<span>'+cpeso(salesLyBase)+' of LY '+cpeso(ly)+'</span>'+(vs>=1?'<span class="badge success">'+icon('check')+'Ahead of LY</span>':'<span>· '+cpeso(ly-salesLyBase)+' to go</span>')});
   h+=kpi({label:'Total transactions',value:started?int(trx):'—',foot:trxLy>0?'<span>'+pct(trxBase/trxLy)+' of LY TRX</span>':'LY TRX not available'});
   h+=kpi({label:'Basket size',value:bk==null?'—':peso(bk),foot:bk!=null&&bkLy!=null?deltaHtml(bk/bkLy-1,'vs LY '+peso(bkLy)):'LY basket not available'});
@@ -1830,9 +1871,14 @@ function renderDashKpis(stores){
 }
 function renderDashCharts(stores){
   var a=$('chRank'),b=$('chRep');if(!a||!b)return;var byId=byIdMap();
-  var items=[];stores.forEach(function(s){var r=byId[s.id],l=latest(r);if(l&&r.ly>0)items.push({id:s.id,name:s.name,area:s.area,last:l,sales:l.sales,ly:r.ly,vs:l.sales/r.ly})});
+  // Rank by VS Target when any store has a target (unless the user picked VS LY).
+  var anyTg=stores.some(function(s){var r=byId[s.id];return r&&r.target>0&&latest(r)});
+  var by=S.rankBy||(anyTg?'target':'ly');
+  ['target','ly'].forEach(function(k){var b2=$('rk-'+k);if(b2)b2.setAttribute('aria-pressed',String(by===k))});
+  $('chRank-s').textContent=by==='target'?'Day total as a share of the sales target · ranked':'Day total as a share of LY full-day sales · ranked';
+  var items=[];stores.forEach(function(s){var r=byId[s.id],l=latest(r),base=by==='target'?r&&r.target:r&&r.ly;if(l&&base>0)items.push({id:s.id,name:s.name,area:s.area,last:l,sales:l.sales,base:base,vs:l.sales/base})});
   items.sort(function(x,y){return y.vs-x.vs});
-  if(items.length)drawRank(a,items);else a.querySelector('.plot').innerHTML=stateBlock('trend','No comparison yet','Stores appear here once they have saved last year and at least one time slot.');
+  if(items.length)drawRank(a,items,by==='target'?'target':'LY');else a.querySelector('.plot').innerHTML=by==='target'?stateBlock('trend','No target comparison yet','Stores appear here once they have saved a target and at least one time slot.'):stateBlock('trend','No comparison yet','Stores appear here once they have saved last year and at least one time slot.');
   var counts=WINS.map(function(w){return stores.filter(function(s){var r=byId[s.id];return r&&r.w[w.k].sales!==''}).length});
   if(counts.some(function(c){return c>0}))drawReport(b,counts,stores.length);else b.querySelector('.plot').innerHTML=stateBlock('trend','No slots encoded yet','Bars appear as stores encode their time slots.');
 }
@@ -1840,12 +1886,12 @@ function renderDashTable(stores){
   var el=$('dashTable');if(!el)return;
   var byId=byIdMap(),rows=stores.map(function(s){return rowOf(s,byId[s.id])}),st=S.sort,a='sort';
   $('dashCount').textContent=stores.length+' store'+(stores.length===1?'':'s')+' · '+rows.filter(function(x){return x.has}).length+' with entries';
-  var ws=visWins(),ms=visMets(),ncols=9+(ms.length?ws.length*ms.length:0),wh=winHeads(st,a);
+  var ws=visWins(),ms=visMets(),ncols=11+(ms.length?ws.length*ms.length:0),wh=winHeads(st,a);
   var h='<div class="table-wrap"><table class="dt'+(PREF.density==='compact'?' dense':'')+'"><caption class="sr-only">Store sales by time slot for '+esc(fmtDate(S.date))+'</caption><thead><tr>';
   h+=sortTh('id','ID',st,a,'l frz c-id',' rowspan="2"')+sortTh('name','Store',st,a,'l frz2',' rowspan="2"')+sortTh('status','Status',st,a,'l',' rowspan="2"')+sortTh('ly','Sales LY',st,a,'',' rowspan="2"')+sortTh('trxLy','TRX LY',st,a,'',' rowspan="2"');
-  h+='<th scope="colgroup" colspan="4" class="gs">Day total</th>'+wh[0]+'</tr><tr class="r2">'+sortTh('latest','Latest slot',st,a,'gs')+sortTh('sofar','Total sales',st,a)+sortTh('sotrx','Total TRX',st,a)+sortTh('vs','VS LY',st,a)+wh[1]+'</tr></thead><tbody>';
-  function rowHtml(x){return '<tr><td class="l frz c-id">'+esc(x.s.id)+'</td><td class="l frz2">'+esc(x.s.name)+(x.s.remarks&&x.s.remarks.toLowerCase()==='new'?' <span class="badge info">New</span>':'')+'</td><td class="l">'+statusBadge(x.status)+'</td><td>'+money(x.r.ly)+'</td><td>'+int(x.r.trxLy)+'</td><td class="gs">'+slotBadge(x.l)+'</td><td>'+(x.l?money(x.l.sales):'')+'</td><td>'+(x.l?int(x.l.trx):'')+'</td><td>'+vsCell(x.vs)+'</td>'+recWinCells(x.r)+'</tr>'}
-  function totalHtml(label,list,cls){var recs=list.filter(function(x){return x.has}).map(function(x){return x.r}),g=agg(recs),sf=soFar(recs);return '<tr class="'+cls+'"><td class="l frz c-id"></td><td class="l frz2">'+label+'</td><td></td><td>'+money(g.ly)+'</td><td>'+int(g.trxLy)+'</td><td class="gs"></td><td>'+money(sf.sales)+'</td><td>'+int(sf.trx)+'</td><td>'+vsCell(sf.vs)+'</td>'+aggWinCells(g)+'</tr>'}
+  h+='<th scope="colgroup" colspan="6" class="gs">Day total</th>'+wh[0]+'</tr><tr class="r2">'+sortTh('latest','Latest slot',st,a,'gs')+sortTh('sofar','Total sales',st,a)+sortTh('sotrx','Total TRX',st,a)+sortTh('vs','VS LY',st,a)+sortTh('target','Target',st,a)+sortTh('vt','VS Target',st,a)+wh[1]+'</tr></thead><tbody>';
+  function rowHtml(x){return '<tr><td class="l frz c-id">'+esc(x.s.id)+'</td><td class="l frz2">'+esc(x.s.name)+(x.s.remarks&&x.s.remarks.toLowerCase()==='new'?' <span class="badge info">New</span>':'')+'</td><td class="l">'+statusBadge(x.status)+'</td><td>'+money(x.r.ly)+'</td><td>'+int(x.r.trxLy)+'</td><td class="gs">'+slotBadge(x.l)+'</td><td>'+(x.l?money(x.l.sales):'')+'</td><td>'+(x.l?int(x.l.trx):'')+'</td><td>'+vsCell(x.vs)+'</td><td>'+money(x.r.target)+'</td><td>'+vsCell(x.vt)+'</td>'+recWinCells(x.r)+'</tr>'}
+  function totalHtml(label,list,cls){var recs=list.filter(function(x){return x.has}).map(function(x){return x.r}),g=agg(recs),sf=soFar(recs);return '<tr class="'+cls+'"><td class="l frz c-id"></td><td class="l frz2">'+label+'</td><td></td><td>'+money(g.ly)+'</td><td>'+int(g.trxLy)+'</td><td class="gs"></td><td>'+money(sf.sales)+'</td><td>'+int(sf.trx)+'</td><td>'+vsCell(sf.vs)+'</td><td>'+money(sf.target)+'</td><td>'+vsCell(sf.vt)+'</td>'+aggWinCells(g)+'</tr>'}
   if(PREF.group){
     scopeAreas().forEach(function(area){
       var list=sortRows(rows.filter(function(x){return x.s.area===area}),st);if(!list.length)return;
@@ -1855,12 +1901,12 @@ function renderDashTable(stores){
     });
   }else sortRows(rows,st).forEach(function(x){h+=rowHtml(x)});
   h+=totalHtml('Grand total',rows,'grand');
-  el.innerHTML=h+'</tbody></table></div><div class="table-foot"><span>Slot columns show each slot’s own sales; VS LY is the running total through that slot. Subtotals compare only stores that reported the slot.</span><span>'+rows.length+' rows</span></div>';
+  el.innerHTML=h+'</tbody></table></div><div class="table-foot"><span>Slot columns show each slot’s own sales; VS LY is the running total through that slot. VS Target = day total ÷ target. Subtotals compare only stores that have that base.</span><span>'+rows.length+' rows</span></div>';
 }
 function exportDash(){
   var stores=filteredStores(),byId=byIdMap();if(!stores.length){toast('Nothing to export for the current filters.','warning');return}
-  var out=[csvHead(['Date','Area','Store ID','Store','Status','Sales LY','TRX LY','Latest slot','Total sales','Total TRX','VS LY total %'])];
-  sortRows(stores.map(function(s){return rowOf(s,byId[s.id])}),S.sort).forEach(function(x){out.push([S.date,x.s.area,x.s.id,x.s.name,STORE_STATUS[x.status].l,x.r.ly,x.r.trxLy,x.l?x.l.l:'',x.l?x.l.sales:'',x.l?x.l.trx:'',x.vs==null?'':(x.vs*100).toFixed(2)].concat(csvWins(x.r)))});
+  var out=[csvHead(['Date','Area','Store ID','Store','Status','Sales LY','TRX LY','Latest slot','Total sales','Total TRX','VS LY total %','Target','VS Target %'])];
+  sortRows(stores.map(function(s){return rowOf(s,byId[s.id])}),S.sort).forEach(function(x){out.push([S.date,x.s.area,x.s.id,x.s.name,STORE_STATUS[x.status].l,x.r.ly,x.r.trxLy,x.l?x.l.l:'',x.l?x.l.sales:'',x.l?x.l.trx:'',x.vs==null?'':(x.vs*100).toFixed(2),x.r.target,x.vt==null?'':(x.vt*100).toFixed(2)].concat(csvWins(x.r)))});
   downloadCsv('hakot-day-'+S.date+'.csv',out);
 }
 
@@ -2227,16 +2273,18 @@ async function withBusy(btn,fn){
   finally{S.busy=false;if(btn&&document.body.contains(btn)){btn.disabled=false;btn.innerHTML=old}}
 }
 async function saveLY(btn){
-  var s=num($('fLySales').value),t=num($('fLyTrx').value);
+  var g=num($('fTarget').value),s=num($('fLySales').value),t=num($('fLyTrx').value);
+  setErr('fTarget',g===''?'Enter the sales target.':g<=0?'Must be greater than 0.':'');
   setErr('fLySales',s===''?'Enter last year sales.':s<0?'Must be 0 or more.':'');
   setErr('fLyTrx',t===''?'Enter last year TRX count.':t<0?'Must be 0 or more.':'');
+  if(g===''||g<=0){$('fTarget').focus();return}
   if(s===''||s<0){$('fLySales').focus();return}
   if(t===''||t<0){$('fLyTrx').focus();return}
   if(s===0&&!(await confirmDialog({title:'Save zero last-year sales?',html:'Sales last year is '+PESO+'0.00. Use this only for new stores without last-year data.',ok:'Save anyway'})))return;
   await withBusy(btn,async function(){
-    var j=await api('/api/save',{date:S.date,storeId:S.store,ly:{sales:s,trx:t}});
+    var j=await api('/api/save',{date:S.date,storeId:S.store,ly:{sales:s,trx:t},target:g});
     upsert(j.rec);S.editLY=false;S.win=nextWin(j.rec)||'FINAL';
-    toast('Last year figures saved','success');renderEncodeParts();
+    toast('Target and last year saved','success');renderEncodeParts();
   });
 }
 async function saveWin(btn){
@@ -2295,6 +2343,7 @@ document.addEventListener('click',function(e){
   else if(a==='win'){S.win=el.getAttribute('data-k');renderEntry();var fs=$('fSales');if(fs)fs.focus()}
   else if(a==='saveWin'){saveWin(el)}
   else if(a==='refresh'){reload('Data refreshed')}
+  else if(a==='rank'){S.rankBy=el.getAttribute('data-k');renderDashCharts(filteredStores())}
   else if(a==='retry'){reload()}
   else if(a==='refreshUsers'){loadUsers().then(function(){renderApp();toast('Accounts refreshed','info')}).catch(function(er){toast(er.message,'error')})}
   else if(a==='setStatus'){setStatus(el)}
@@ -2364,6 +2413,7 @@ document.addEventListener('keydown',function(e){
   if(id&&/^w[aq]-\d+$/.test(id)){e.preventDefault();var nxt=$(id.slice(0,3)+(+id.slice(3)+1));if(nxt)nxt.focus();else{var sb=document.querySelector(id.charAt(1)==='a'?'[data-act=wl-save-alloc]':'[data-act=wl-save-slot]');if(sb)sb.click()}return}
   if(id==='fSales'){e.preventDefault();$('fTrx').focus()}
   else if(id==='fTrx'){e.preventDefault();var b=document.querySelector('[data-act=saveWin]');if(b)saveWin(b)}
+  else if(id==='fTarget'){e.preventDefault();$('fLySales').focus()}
   else if(id==='fLySales'){e.preventDefault();$('fLyTrx').focus()}
   else if(id==='fLyTrx'){e.preventDefault();var c=document.querySelector('[data-act=saveLY]');if(c)saveLY(c)}
 });
