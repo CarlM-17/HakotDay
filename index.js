@@ -1176,6 +1176,9 @@ td.wrap{white-space:normal;min-width:200px;max-width:340px}
 .modal h2{font-size:17px;margin-bottom:6px}
 .modal p{margin:0;color:var(--text-2);font-size:14px}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:22px;flex-wrap:wrap}
+.gen-btn{margin-left:auto}
+@media (max-width:640px){.gen-btn{margin-left:0}}
+.asof{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:10px;margin-top:14px}
 #toasts{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));display:grid;gap:8px;z-index:160;width:min(380px,calc(100vw - 32px))}
 .toast{display:flex;gap:10px;align-items:flex-start;background:var(--surface);color:var(--text);border:1px solid var(--border);border-left:3px solid var(--info);border-radius:var(--r-md);box-shadow:var(--shadow-2);padding:10px 8px 10px 12px;font-size:13.5px;animation:slidein .2s var(--ease)}
 .toast.out{opacity:0;transform:translateY(6px);transition:all .18s var(--ease)}
@@ -1378,6 +1381,107 @@ function toast(msg,type){
   function rm(){t.classList.add('out');setTimeout(function(){t.remove()},200)}
   t.querySelector('.toast-x').onclick=function(){clearTimeout(h);rm()};
   while(box.children.length>3)box.firstChild.remove();
+}
+/* ---- Gen. Sales Update: portrait PNG for the group chat, numbers identical to the dashboard cards ---- */
+function updateStats(stores){
+  var byId=byIdMap(),o={n:stores.length,started:0,finals:0,sales:0,trx:0,salesLyBase:0,ly:0,trxBase:0,trxLy:0,bLy:0,bTrxLy:0,salesTgBase:0,tg:0,noLyStores:0,noLySales:0};
+  stores.forEach(function(s){var r=byId[s.id],l=latest(r);if(!l)return;o.started++;if(r.w.FINAL.sales!=='')o.finals++;o.sales+=l.sales;o.trx+=l.trx||0;
+    if(r.ly>0){o.salesLyBase+=l.sales;o.ly+=r.ly}else{o.noLyStores++;o.noLySales+=l.sales}
+    if(r.trxLy>0){o.trxBase+=l.trx||0;o.trxLy+=r.trxLy}else o.noLyTrx=(o.noLyTrx||0)+(l.trx||0);
+    if(r.ly>0&&r.trxLy>0){o.bLy+=r.ly;o.bTrxLy+=r.trxLy}
+    if(r.target>0){o.salesTgBase+=l.sales;o.tg+=r.target}});
+  o.index=o.ly>0?o.salesLyBase/o.ly:null;o.diff=o.ly>0?o.salesLyBase-o.ly:null;o.vt=o.tg>0?o.salesTgBase/o.tg:null;
+  o.trxIndex=o.trxLy>0?o.trxBase/o.trxLy:null;o.bk=o.trx>0?o.sales/o.trx:null;o.bkLy=o.bTrxLy>0?o.bLy/o.bTrxLy:null;
+  o.bkGrowth=o.bk!=null&&o.bkLy!=null?o.bk/o.bkLy-1:null;
+  return o;
+}
+function longDate(iso){var p=String(iso).split('-');return p.length===3?p[1]+'-'+p[2]+'-'+p[0]:iso}
+function nowPHParts(){var t=new Date().toLocaleTimeString('en-US',{timeZone:'Asia/Manila',hour:'numeric',minute:'2-digit',hour12:true});var m=t.match(/^(\d+):(\d+)\s*(AM|PM)$/i);return m?{h:m[1]+(m[2]==='00'?'':':'+m[2]),ap:m[3].toUpperCase()}:{h:'',ap:'PM'}}
+// Ask for the "as of" time (number + AM/PM), then draw and download the image.
+function genSalesUpdate(){
+  var stores=filteredStores(),st=updateStats(stores);
+  if(!st.started){toast('No store has encoded sales for this date yet.','warning');return}
+  var prev=document.activeElement,now=nowPHParts();
+  var w=document.createElement('div');w.className='modal-backdrop';
+  w.innerHTML='<form class="modal" role="dialog" aria-modal="true" aria-labelledby="gu-t" novalidate><div class="modal-ic info">'+icon('image')+'</div><h2 id="gu-t">Generate sales update</h2><p>CAMANAVA Hakot Day Sales Update · '+esc(longDate(S.date))+'</p>'
+    +'<div class="asof"><div class="field"><label class="label" for="guTime">As of time<span class="req" aria-hidden="true">*</span></label><input class="input num" id="guTime" inputmode="decimal" autocomplete="off" placeholder="e.g. 3 or 3:30" value="'+esc(now.h)+'" aria-describedby="guTime-err"><div class="err-msg" id="guTime-err" hidden></div></div>'
+    +'<div class="field"><label class="label" for="guAp">AM / PM</label><select class="select" id="guAp"><option'+(now.ap==='AM'?' selected':'')+'>AM</option><option'+(now.ap==='PM'?' selected':'')+'>PM</option></select></div></div>'
+    +'<div class="modal-actions"><button type="button" class="btn" data-g="0">Cancel</button><button type="submit" class="btn btn-primary" data-g="1">'+icon('download')+'Generate PNG</button></div></form>';
+  document.body.appendChild(w);
+  var inp=w.querySelector('#guTime');inp.focus();inp.select();
+  function close(){document.removeEventListener('keydown',key,true);w.remove();if(prev&&prev.focus&&document.body.contains(prev))prev.focus()}
+  function key(e){if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close()}}
+  document.addEventListener('keydown',key,true);
+  w.addEventListener('click',function(e){if(e.target===w||e.target.closest('[data-g="0"]'))close()});
+  w.querySelector('form').addEventListener('submit',async function(e){
+    e.preventDefault();e.stopPropagation();
+    var v=inp.value.trim().replace(/\s+/g,'').replace('.',':'),m=v.match(/^(1[0-2]|0?[1-9])(?::([0-5]\d))?$/);
+    if(!m){setErr('guTime','Enter an hour from 1 to 12, e.g. 3 or 3:30.');inp.focus();return}
+    var label=(+m[1])+':'+(m[2]||'00')+' '+w.querySelector('#guAp').value;
+    var btn=w.querySelector('[data-g="1"]');btn.disabled=true;btn.innerHTML='<span class="spinner" aria-hidden="true"></span>Generating…';
+    try{await drawSalesUpdate(stores,st,label);close()}catch(er){toast(er.message||'Export failed','error');btn.disabled=false;btn.innerHTML=icon('download')+'Generate PNG'}
+  });
+}
+async function drawSalesUpdate(stores,st,asOf){
+  var logo=await new Promise(function(res){var im=new Image();im.onload=function(){res(im)};im.onerror=function(){res(null)};im.src='/favicon-64.png'});
+  var y1=+String(S.date).slice(0,4),y0=y1-1;
+  var F='"Segoe UI",Inter,Roboto,system-ui,sans-serif',INK='#1f2937',MUTED='#5f6b63',LINE='#e3e9e5',DARK='#0e2a1b',GREEN='#15803d',RED='#b91c1c',CARD='#f6f9f7';
+  var full=function(v){return v==null?'—':(v<0?'-':'')+PESO+Math.round(Math.abs(v)).toLocaleString('en-PH')};
+  var pc=function(v){return v==null?'—':(v*100).toFixed(2)+'%'};
+  var sign=function(v){return v==null?INK:v>=0?GREEN:RED};
+  // Sections: [title, rows[label, value, colour?, big?], optional meter]
+  var sections=[
+    ['SALES',[[y1+' Sales',full(st.salesLyBase)],[y0+' Sales',full(st.ly)],['Index',pc(st.index),st.index!=null&&st.index>=1?GREEN:INK,true],['Diff Amount',st.diff==null?'—':(st.diff>=0?'+':'')+full(st.diff),sign(st.diff)]]],
+    ['VS TARGET',[['Achievement',pc(st.vt),st.vt!=null&&st.vt>=1?GREEN:INK,true],['Sales vs Target',st.vt==null?'No target encoded':full(st.salesTgBase)+' / '+full(st.tg)]],st.vt],
+    ['TRANSACTIONS',[['TRX '+y1,st.trxLy>0?Math.round(st.trxBase).toLocaleString('en-PH'):'—'],['TRX '+y0,st.trxLy>0?Math.round(st.trxLy).toLocaleString('en-PH'):'—'],['TRX Index',pc(st.trxIndex),st.trxIndex!=null&&st.trxIndex>=1?GREEN:INK,true]]],
+    ['BASKET SIZE',[['Basket Size '+y1,st.bk==null?'—':PESO+money(st.bk)],['Basket Size '+y0,st.bkLy==null?'—':PESO+money(st.bkLy)],['Basket Size Growth',st.bkGrowth==null?'—':(st.bkGrowth>=0?'\u25B2 ':'\u25BC ')+Math.abs(st.bkGrowth*100).toFixed(2)+'%',sign(st.bkGrowth),true]]]
+  ];
+  var W=1080,P=56,rowH=64,headH=356,secGap=26,secHead=58;
+  var H=headH+P;sections.forEach(function(sc){H+=secHead+sc[1].length*rowH+(sc[2]!=null?34:0)+20+secGap});H+=110;
+  var SC=2,cv=document.createElement('canvas');cv.width=W*SC;cv.height=H*SC;var g=cv.getContext('2d');g.scale(SC,SC);
+  g.fillStyle='#ffffff';g.fillRect(0,0,W,H);
+  // Header band
+  g.fillStyle=DARK;g.fillRect(0,0,W,headH);
+  if(logo){g.save();g.beginPath();g.arc(P+56,P+56,56,0,Math.PI*2);g.clip();g.drawImage(logo,P,P,112,112);g.restore()}
+  g.textBaseline='alphabetic';g.textAlign='left';
+  var tx=P+136;
+  g.fillStyle='#ffffff';g.font='800 40px '+F;g.fillText('CAMANAVA',tx,P+42);
+  g.font='700 40px '+F;g.fillText('Hakot Day Sales Update',tx,P+92);
+  g.fillStyle='#86efac';g.font='800 46px '+F;g.fillText(longDate(S.date),P,P+190);
+  g.fillStyle='#ffffff';g.font='600 32px '+F;g.fillText('As of '+asOf,P,P+238);
+  var scope=(S.me.scope?myStores().length+' stores in scope':'All stores')+(S.f.areas.length?' \u00b7 '+S.f.areas.join(', '):'')+' \u00b7 '+st.started+' of '+st.n+' stores reporting';
+  g.fillStyle='#cfe1d5';g.font='400 22px '+F;g.fillText(scope,P,P+270);
+  // Sections
+  var y=headH+P;
+  sections.forEach(function(sc){
+    var rows=sc[1],hasMeter=sc[2]!=null,boxH=secHead+rows.length*rowH+(hasMeter?34:0)+20;
+    g.fillStyle=CARD;g.fillRect(P-16,y-12,W-2*(P-16),boxH);
+    g.fillStyle=GREEN;g.fillRect(P-16,y-12,6,boxH);
+    g.fillStyle=MUTED;g.font='800 22px '+F;g.textAlign='left';g.fillText(sc[0],P+8,y+28);
+    var ry=y+secHead;
+    rows.forEach(function(r,i){
+      var cy=ry+i*rowH+rowH/2+12;
+      g.textAlign='left';g.fillStyle=INK;g.font='500 32px '+F;g.fillText(r[0]+' :',P+8,cy);
+      g.textAlign='right';g.fillStyle=r[2]||INK;g.font=(r[3]?'800 44px ':'700 36px ')+F;g.fillText(r[1],W-P-8,cy);
+      if(i<rows.length-1){g.strokeStyle=LINE;g.lineWidth=1;g.beginPath();g.moveTo(P+8,ry+(i+1)*rowH);g.lineTo(W-P-8,ry+(i+1)*rowH);g.stroke()}
+    });
+    if(hasMeter){var my=ry+rows.length*rowH+8,mw=W-2*P-16,p=Math.max(0,Math.min(1,sc[2]));
+      g.fillStyle='#d5ebdc';g.fillRect(P+8,my,mw,16);g.fillStyle=sc[2]>=1?'#0ca30c':GREEN;g.fillRect(P+8,my,mw*p,16)}
+    y+=boxH+secGap;
+  });
+  // Footer
+  g.textAlign='left';g.fillStyle=MUTED;g.font='400 20px '+F;
+  var notes=[];
+  if(st.noLyStores){
+    notes.push('Sales, TRX, Index and Diff exclude '+st.noLyStores+' new store'+(st.noLyStores===1?'':'s')+' without LY ('+full(st.noLySales)+', '+Math.round(st.noLyTrx||0).toLocaleString('en-PH')+' TRX).');
+    notes.push('All stores: '+full(st.sales)+' sales · '+Math.round(st.trx).toLocaleString('en-PH')+' TRX.');
+  }
+  notes.push('Generated '+new Date().toLocaleString('en-PH',{timeZone:'Asia/Manila'})+' \u00b7 Hakot Day Sales Monitoring');
+  notes.forEach(function(t,i){g.fillText(t,P-16,y+14+i*30)});
+  var blob=await new Promise(function(res){cv.toBlob(res,'image/png')});
+  var name='CAMANAVA-Hakot-Day-Sales-Update-'+longDate(S.date)+'-'+asOf.replace(/[: ]/g,'')+'.png';
+  var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();
+  setTimeout(function(){URL.revokeObjectURL(a.href);a.remove()},1000);toast('Exported '+name,'success');
 }
 function confirmDialog(o){
   return new Promise(function(resolve){
@@ -1846,7 +1950,7 @@ function renderDashboard(){
   var h=pageHead('Store Performance',esc(scope)+' · '+esc(fmtDate(S.date))+' · <span class="badge">'+icon('eye')+'View only</span>','<button class="btn" data-act="refresh">'+icon('refresh')+'Refresh</button><button class="btn" data-act="export-dash">'+icon('download')+'Export CSV</button>');
   h+='<div class="filterbar" role="search" aria-label="Filters">'+dateCtl()+'<span class="fsep" aria-hidden="true"></span>'+areaFilterHtml();
   h+='<label class="sr-only" for="fStatus">Status</label><select class="select" id="fStatus" style="width:auto;min-width:160px">'+[['all','All statuses'],['none','Not started'],['progress','In progress'],['final','Final submitted']].map(function(o){return '<option value="'+o[0]+'"'+(S.f.status===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>';
-  h+=searchBox('dashQ','Search store or ID',S.f.q)+'<button class="btn btn-ghost" data-act="clear-filters" id="clearF"'+(activeFilters()?'':' hidden')+'>'+icon('x')+'Clear filters <span class="badge info" id="fCount">'+activeFilters()+'</span></button></div><div id="dashBody"></div>';
+  h+=searchBox('dashQ','Search store or ID',S.f.q)+'<button class="btn btn-ghost" data-act="clear-filters" id="clearF"'+(activeFilters()?'':' hidden')+'>'+icon('x')+'Clear filters <span class="badge info" id="fCount">'+activeFilters()+'</span></button><button class="btn btn-primary gen-btn" data-act="gen-update" title="Create a sales update image for the group chat">'+icon('image')+'Gen. Sales Update</button></div><div id="dashBody"></div>';
   $('content').innerHTML=h;renderDashBody();
 }
 function syncFilterUi(){var n=activeFilters(),b=$('clearF');if(b){b.hidden=!n;$('fCount').textContent=n}var al=$('areaLbl');if(al){var sel=S.f.areas;al.textContent=!sel.length?'All':sel.length===1?sel[0]:sel.length+' selected'}}
@@ -2415,6 +2519,7 @@ document.addEventListener('click',function(e){
   else if(a==='saveWin'){saveWin(el)}
   else if(a==='refresh'){reload('Data refreshed')}
   else if(a==='rank'){S.rankBy=el.getAttribute('data-k');renderDashCharts(filteredStores())}
+  else if(a==='gen-update'){genSalesUpdate()}
   else if(a==='rank-png'){exportRankPng(el.getAttribute('data-k')).catch(function(er){toast(er.message||'Export failed','error')})}
   else if(a==='retry'){reload()}
   else if(a==='refreshUsers'){loadUsers().then(function(){renderApp();toast('Accounts refreshed','info')}).catch(function(er){toast(er.message,'error')})}
