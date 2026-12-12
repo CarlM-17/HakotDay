@@ -1334,19 +1334,19 @@ function roleLine(){if(isAdmin())return 'Administrator';if(isViewer())return 'Ar
 function storeLabel(u){if(u.role==='user')return u.storeId+' · '+u.storeName;if(u.role==='admin')return 'All stores';return u.scope?(u.scope.length+' store'+(u.scope.length===1?'':'s')+': '+u.storeName):'All stores'}
 function storeLabelShort(u){if(u.role!=='areamanager'||!u.scope||u.scope.length<=3)return storeLabel(u);var names=String(u.storeName||'').split(', ');return u.scope.length+' stores: '+names.slice(0,3).join(', ')+' +'+(u.scope.length-3)+' more'}
 function upsert(rec){for(var i=0;i<S.rows.length;i++){if(S.rows[i].date===rec.date&&S.rows[i].storeId===rec.storeId){S.rows[i]=rec;return}}S.rows.push(rec)}
-// Subtotals: VS LY compares only stores that reported that window and have LY.
+// Subtotals: VS LY = sales of ALL stores that reported the window / their LY (new stores add sales, no LY).
 function agg(recs){
   var o={ly:'',trxLy:'',w:{}};
   recs.forEach(function(r){if(r.ly!=='')o.ly=(o.ly||0)+r.ly;if(r.trxLy!=='')o.trxLy=(o.trxLy||0)+r.trxLy});
   WINS.forEach(function(w){
     var s=0,t=0,sl=0,l=0,n=0;
-    recs.forEach(function(r){var v=r.w[w.k];if(v.sales!==''){n++;s+=v.sales;t+=(v.trx||0);if(r.ly>0){sl+=cumThrough(r,w.k);l+=r.ly}}});
+    recs.forEach(function(r){var v=r.w[w.k];if(v.sales!==''){n++;s+=v.sales;t+=(v.trx||0);sl+=cumThrough(r,w.k);if(r.ly>0)l+=r.ly}});
     o.w[w.k]={sales:n?s:'',trx:n?t:'',basket:t>0?s/t:null,vs:l>0?sl/l:null};
   });
   return o;
 }
-// Day totals for a group; VS LY / VS Target compare only stores that have that base.
-function soFar(recs){var s=0,t=0,sl=0,l=0,st=0,tg=0,tgAll=0,n=0;recs.forEach(function(r){if(r.target>0)tgAll+=r.target;var x=latest(r);if(x){n++;s+=x.sales;t+=x.trx;if(r.ly>0){sl+=x.sales;l+=r.ly}if(r.target>0){st+=x.sales;tg+=r.target}}});return {sales:n?s:'',trx:n?t:'',vs:l>0?sl/l:null,target:tgAll||'',vt:tg>0?st/tg:null}}
+// Day totals for a group: one sales figure (all reporting stores) over the group's LY and target.
+function soFar(recs){var s=0,t=0,sl=0,l=0,st=0,tg=0,tgAll=0,n=0;recs.forEach(function(r){if(r.target>0)tgAll+=r.target;var x=latest(r);if(x){n++;s+=x.sales;t+=x.trx;sl+=x.sales;st+=x.sales;if(r.ly>0)l+=r.ly;if(r.target>0)tg+=r.target}});return {sales:n?s:'',trx:n?t:'',vs:l>0?sl/l:null,target:tgAll||'',vt:tg>0?st/tg:null}}
 
 /* ================= API ================= */
 async function api(path,body,method){
@@ -1384,12 +1384,13 @@ function toast(msg,type){
 }
 /* ---- Gen. Sales Update: portrait PNG for the group chat, numbers identical to the dashboard cards ---- */
 function updateStats(stores){
-  var byId=byIdMap(),o={n:stores.length,started:0,finals:0,sales:0,trx:0,salesLyBase:0,ly:0,trxBase:0,trxLy:0,bLy:0,bTrxLy:0,salesTgBase:0,tg:0,noLyStores:0,noLySales:0};
+  var byId=byIdMap(),o={n:stores.length,started:0,finals:0,sales:0,trx:0,salesLyBase:0,ly:0,trxBase:0,trxLy:0,bLy:0,bTrxLy:0,salesTgBase:0,tg:0,noLyStores:0,noLySales:0,noTgStores:0,noTgSales:0};
   stores.forEach(function(s){var r=byId[s.id],l=latest(r);if(!l)return;o.started++;if(r.w.FINAL.sales!=='')o.finals++;o.sales+=l.sales;o.trx+=l.trx||0;
-    if(r.ly>0){o.salesLyBase+=l.sales;o.ly+=r.ly}else{o.noLyStores++;o.noLySales+=l.sales}
-    if(r.trxLy>0){o.trxBase+=l.trx||0;o.trxLy+=r.trxLy}else o.noLyTrx=(o.noLyTrx||0)+(l.trx||0);
+    o.salesLyBase+=l.sales;o.salesTgBase+=l.sales;o.trxBase+=l.trx||0; // all stores, so every sales line tallies
+    if(r.ly>0)o.ly+=r.ly;else{o.noLyStores++;o.noLySales+=l.sales}
+    if(r.trxLy>0)o.trxLy+=r.trxLy;
     if(r.ly>0&&r.trxLy>0){o.bLy+=r.ly;o.bTrxLy+=r.trxLy}
-    if(r.target>0){o.salesTgBase+=l.sales;o.tg+=r.target}});
+    if(r.target>0)o.tg+=r.target;else{o.noTgStores++;o.noTgSales+=l.sales}});
   o.index=o.ly>0?o.salesLyBase/o.ly:null;o.diff=o.ly>0?o.salesLyBase-o.ly:null;o.vt=o.tg>0?o.salesTgBase/o.tg:null;
   o.trxIndex=o.trxLy>0?o.trxBase/o.trxLy:null;o.bk=o.trx>0?o.sales/o.trx:null;o.bkLy=o.bTrxLy>0?o.bLy/o.bTrxLy:null;
   o.bkGrowth=o.bk!=null&&o.bkLy!=null?o.bk/o.bkLy-1:null;
@@ -1472,10 +1473,8 @@ async function drawSalesUpdate(stores,st,asOf){
   // Footer
   g.textAlign='left';g.fillStyle=MUTED;g.font='400 20px '+F;
   var notes=[];
-  if(st.noLyStores){
-    notes.push('Sales, TRX, Index and Diff exclude '+st.noLyStores+' new store'+(st.noLyStores===1?'':'s')+' without LY ('+full(st.noLySales)+', '+Math.round(st.noLyTrx||0).toLocaleString('en-PH')+' TRX).');
-    notes.push('All stores: '+full(st.sales)+' sales · '+Math.round(st.trx).toLocaleString('en-PH')+' TRX.');
-  }
+  if(st.noLyStores)notes.push('Includes '+st.noLyStores+' store'+(st.noLyStores===1?'':'s')+' with no '+y0+' sales ('+full(st.noLySales)+').');
+  if(st.vt!=null&&st.noTgStores)notes.push('Includes '+st.noTgStores+' store'+(st.noTgStores===1?'':'s')+' with no target ('+full(st.noTgSales)+').');
   notes.push('Generated '+new Date().toLocaleString('en-PH',{timeZone:'Asia/Manila'})+' \u00b7 Hakot Day Sales Monitoring');
   notes.forEach(function(t,i){g.fillText(t,P-16,y+14+i*30)});
   var blob=await new Promise(function(res){cv.toBlob(res,'image/png')});
@@ -1971,8 +1970,8 @@ function renderDashKpis(stores){
   var el=$('kpis');if(!el)return;var byId=byIdMap(),n=stores.length;
   var started=0,finals=0,sales=0,salesLyBase=0,ly=0,trx=0,trxBase=0,trxLy=0,bLy=0,bTrxLy=0,salesTgBase=0,tgSum=0,tgStores=0;
   stores.forEach(function(s){var r=byId[s.id];if(r&&r.target>0)tgStores++;var l=latest(r);if(!l)return;started++;if(r.w.FINAL.sales!=='')finals++;sales+=l.sales;trx+=l.trx||0;
-    if(r.target>0){salesTgBase+=l.sales;tgSum+=r.target}
-    if(r.ly>0){salesLyBase+=l.sales;ly+=r.ly}if(r.trxLy>0){trxBase+=l.trx||0;trxLy+=r.trxLy}if(r.ly>0&&r.trxLy>0){bLy+=r.ly;bTrxLy+=r.trxLy}});
+    salesTgBase+=l.sales;salesLyBase+=l.sales;trxBase+=l.trx||0; // all stores: same sales/TRX on every card
+    if(r.target>0)tgSum+=r.target;if(r.ly>0)ly+=r.ly;if(r.trxLy>0)trxLy+=r.trxLy;if(r.ly>0&&r.trxLy>0){bLy+=r.ly;bTrxLy+=r.trxLy}});
   var vs=ly>0?salesLyBase/ly:null,vt=tgSum>0?salesTgBase/tgSum:null,bk=trx>0?sales/trx:null,bkLy=bTrxLy>0?bLy/bTrxLy:null;
   var h=kpi({label:'Total sales',value:started?cpeso(sales):'—',title:started?peso(sales):'',foot:started?started+' store'+(started===1?'':'s')+' reporting':'No store has encoded yet'});
   h+=kpi({label:'VS Target',value:vt==null?'—':pct(vt),meter:vt==null?'':meterHtml(vt,'Day total as percent of sales target'),title:vt==null?'':peso(salesTgBase)+' of target '+peso(tgSum),foot:vt==null?(tgStores?'Needs at least one slot':'No store has entered a target'):'<span>'+cpeso(salesTgBase)+' of '+cpeso(tgSum)+'</span>'+(vt>=1?'<span class="badge success">'+icon('check')+'Achieved</span>':'<span>· '+cpeso(tgSum-salesTgBase)+' to go</span>')});
@@ -2006,7 +2005,7 @@ async function exportRankPng(by){
   g.textBaseline='alphabetic';g.textAlign='left';
   g.fillStyle=INK;g.font='700 34px '+F;g.fillText('CMNV Hakot Day Sales Update',tx,74);
   g.fillStyle=BAR;g.font='700 24px '+F;g.fillText(shortDate(S.date),tx,104);
-  var sumS=0,sumB=0;items.forEach(function(it){sumS+=it.sales;sumB+=it.base});
+  var sumS=updateStats(stores).sales,sumB=0;items.forEach(function(it){sumB+=it.base}); // overall matches the dashboard card
   g.fillStyle=INK;g.font='600 19px '+F;g.fillText('Achievement by store · '+lbl,P,150);
   var scope=(S.me.scope?myStores().length+' stores in scope':'All stores')+(S.f.areas.length?' · Area: '+S.f.areas.join(', '):'');
   g.fillStyle=MUTED;g.font='400 14.5px '+F;
@@ -2076,7 +2075,7 @@ function renderDashTable(stores){
     });
   }else sortRows(rows,st).forEach(function(x){h+=rowHtml(x)});
   h+=totalHtml('Grand total',rows,'grand');
-  el.innerHTML=h+'</tbody></table></div><div class="table-foot"><span>Slot columns show each slot’s own sales; VS LY is the running total through that slot. VS Target = day total ÷ target. Subtotals compare only stores that have that base.</span><span>'+rows.length+' rows</span></div>';
+  el.innerHTML=h+'</tbody></table></div><div class="table-foot"><span>Slot columns show each slot’s own sales; VS LY is the running total through that slot. VS Target = day total ÷ target. Subtotals count the sales of all reporting stores, including new stores with no LY.</span><span>'+rows.length+' rows</span></div>';
 }
 function exportDash(){
   var stores=filteredStores(),byId=byIdMap();if(!stores.length){toast('Nothing to export for the current filters.','warning');return}
