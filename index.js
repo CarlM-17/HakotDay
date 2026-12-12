@@ -1177,6 +1177,7 @@ td.wrap{white-space:normal;min-width:200px;max-width:340px}
 .modal p{margin:0;color:var(--text-2);font-size:14px}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:22px;flex-wrap:wrap}
 .gen-btn{margin-left:auto}
+.ar-pos{color:var(--success)}.ar-neg{color:var(--danger)}
 @media (max-width:640px){.gen-btn{margin-left:0}}
 .asof{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:10px;margin-top:14px}
 #toasts{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));display:grid;gap:8px;z-index:160;width:min(380px,calc(100vw - 32px))}
@@ -1962,9 +1963,10 @@ function renderDashBody(){
   var h='<div class="kpis k6" id="kpis" role="region" aria-label="Key figures"></div><div class="grid-charts">';
   h+='<section class="card chart" id="chRank" aria-labelledby="chRank-t"><div class="card-h"><div><h2 class="card-t" id="chRank-t">Achievement by store</h2><div class="card-s" id="chRank-s"></div></div><div class="tools"><div class="seg" role="group" aria-label="Rank stores by"><button class="seg-b" data-act="rank" data-k="target" id="rk-target">VS Target</button><button class="seg-b" data-act="rank" data-k="ly" id="rk-ly">VS LY</button></div><div class="anchor"><button class="btn btn-sm" data-act="menu" data-m="rankpng" aria-haspopup="menu" aria-expanded="false" title="Download the ranking as an image">'+icon('image')+'PNG'+icon('chevD')+'</button><div class="pop pop-r" id="pop-rankpng" role="menu" aria-label="Export ranking as PNG" hidden><div class="pop-label">Export as PNG</div><button class="menu-item" role="menuitem" data-act="rank-png" data-k="target">'+icon('trend')+'VS Target</button><button class="menu-item" role="menuitem" data-act="rank-png" data-k="ly">'+icon('history')+'VS LY</button></div></div></div></div><div class="card-b"><div class="plot plot-scroll"></div></div><div class="ctip" role="tooltip"></div></section>';
   h+='<section class="card chart" id="chRep" aria-labelledby="chRep-t"><div class="card-h"><div><h2 class="card-t" id="chRep-t">Reporting by time slot</h2><div class="card-s">Stores that have encoded each slot</div></div></div><div class="card-b"><div class="plot"></div></div><div class="ctip" role="tooltip"></div></section></div>';
+  h+='<section class="card" aria-labelledby="area-t"><div class="card-h"><div><h2 class="card-t" id="area-t">Area performance</h2><div class="card-s">Day total vs last year and vs target · ranked by VS Target</div></div><div class="tools"><button class="btn btn-sm" data-act="area-png" title="Download the area summary as an image">'+icon('image')+'PNG</button></div></div><div id="areaTable"></div></section>';
   h+='<section class="card"><div class="card-h toolbar"><div><h2 class="card-t">Store detail</h2><div class="card-s" id="dashCount"></div></div><div class="tools">'+densityBtn()+colsMenu(true)+'</div></div><div id="dashTable"></div></section>';
   el.innerHTML=h;
-  renderDashKpis(stores);renderDashCharts(stores);renderDashTable(stores);
+  renderDashKpis(stores);renderDashCharts(stores);renderAreaTable(stores);renderDashTable(stores);
 }
 function renderDashKpis(stores){
   var el=$('kpis');if(!el)return;var byId=byIdMap(),n=stores.length;
@@ -1980,6 +1982,75 @@ function renderDashKpis(stores){
   h+=kpi({label:'Basket size',value:bk==null?'—':peso(bk),foot:bk!=null&&bkLy!=null?deltaHtml(bk/bkLy-1,'vs LY '+peso(bkLy)):'LY basket not available'});
   h+=kpi({label:'Reporting',value:started+' / '+n,meter:meterHtml(n?started/n:0,'Stores reporting'),foot:'<span>'+finals+' final submitted</span>'});
   el.innerHTML=h;
+}
+/* ---- Area performance: one row per area, same totals as the dashboard cards ---- */
+function areaItems(stores){
+  var m={},out=[];
+  stores.forEach(function(s){var k=s.area||'No area';(m[k]=m[k]||[]).push(s)});
+  Object.keys(m).forEach(function(k){var o=updateStats(m[k]);o.area=k;o.diffTg=o.tg>0?o.salesTgBase-o.tg:null;out.push(o)});
+  function v(o){return o.vt!=null?o.vt:-1}
+  out.sort(function(x,y){return v(y)-v(x)||y.sales-x.sales||(x.area<y.area?-1:1)});
+  return out;
+}
+function signedPeso(n){return n==null?'—':(n<0?'-':'+')+PESO+Math.round(Math.abs(n)).toLocaleString('en-PH')}
+function renderAreaTable(stores){
+  var el=$('areaTable');if(!el)return;
+  var items=areaItems(stores),tot=updateStats(stores);tot.area='Total';tot.diffTg=tot.tg>0?tot.salesTgBase-tot.tg:null;
+  function diff(n){return '<td class="num'+(n==null?'':n<0?' ar-neg':' ar-pos')+'">'+signedPeso(n)+'</td>'}
+  function per(v){return '<td class="num"><b>'+(v==null?'—':pct(v))+'</b>'+(v!=null&&v>=1?' <span class="ar-pos" title="100% or better">✓</span>':'')+'</td>'}
+  function row(o,cls){return '<tr'+(cls?' class="'+cls+'"':'')+'><td class="l">'+esc(o.area)+'</td><td class="num">'+o.started+' / '+o.n+'</td><td class="num">'+(o.started?money(o.sales):'—')+'</td><td class="num">'+(o.ly>0?money(o.ly):'—')+'</td>'+per(o.index)+diff(o.diff)+'<td class="num">'+(o.tg>0?money(o.tg):'—')+'</td>'+per(o.vt)+diff(o.diffTg)+'</tr>'}
+  el.innerHTML='<div class="table-wrap"><table class="dt ar-t"><caption class="sr-only">Area performance for '+esc(fmtDate(S.date))+'</caption><thead><tr>'
+    +[['Area','l'],['Reporting',''],['Total sales',''],['Sales LY',''],['VS LY',''],['Diff vs LY',''],['Target',''],['VS Target',''],['Diff vs target','']].map(function(c){return '<th scope="col"'+(c[1]?' class="'+c[1]+'"':'')+'>'+c[0]+'</th>'}).join('')
+    +'</tr></thead><tbody>'+items.map(function(o){return row(o)}).join('')+row(tot,'grand')+'</tbody></table></div>';
+}
+// Large-type PNG of the area summary for the group chat.
+async function exportAreaPng(){
+  var stores=filteredStores(),st=updateStats(stores);
+  if(!st.started){toast('No store has encoded sales for this date yet.','warning');return}
+  var items=areaItems(stores);st.area='TOTAL';st.diffTg=st.tg>0?st.salesTgBase-st.tg:null;
+  var logo=await new Promise(function(res){var im=new Image();im.onload=function(){res(im)};im.onerror=function(){res(null)};im.src='/favicon-64.png'});
+  var F='"Segoe UI",Inter,Roboto,system-ui,sans-serif',INK='#1f2937',MUTED='#5f6b63',LINE='#dfe7e2',DARK='#0e2a1b',GREEN='#15803d',RED='#b91c1c';
+  var y1=+String(S.date).slice(0,4),y0=y1-1,notes=[];
+  if(st.noLyStores)notes.push('Includes '+st.noLyStores+' store'+(st.noLyStores===1?'':'s')+' with no '+y0+' sales ('+PESO+Math.round(st.noLySales).toLocaleString('en-PH')+').');
+  if(st.tg>0&&st.noTgStores)notes.push('Includes '+st.noTgStores+' store'+(st.noTgStores===1?'':'s')+' with no target ('+PESO+Math.round(st.noTgSales).toLocaleString('en-PH')+').');
+  notes.push('Generated '+new Date().toLocaleString('en-PH',{timeZone:'Asia/Manila'})+' \u00b7 Hakot Day Sales Monitoring');
+  var SC=2,W=1280,P=48,headH=224,colH=60,rowH=112,top=headH+colH,H=top+(items.length+1)*rowH+34+notes.length*28+20;
+  var cv=document.createElement('canvas');cv.width=W*SC;cv.height=H*SC;var g=cv.getContext('2d');g.scale(SC,SC);
+  function text(t,x,y,font,color,align){g.font=font+' '+F;g.fillStyle=color;g.textAlign=align||'left';g.fillText(t,x,y)}
+  function fit(t,font,maxW){g.font=font+' '+F;if(g.measureText(t).width<=maxW)return t;while(t.length>1&&g.measureText(t+'…').width>maxW)t=t.slice(0,-1);return t+'…'}
+  g.textBaseline='alphabetic';g.fillStyle='#ffffff';g.fillRect(0,0,W,H);
+  g.fillStyle=DARK;g.fillRect(0,0,W,headH);
+  if(logo)g.drawImage(logo,P,36,96,96);
+  var tx=logo?P+116:P;
+  text('CAMANAVA Hakot Day Sales Update',tx,78,'800 40px','#ffffff');
+  text('Area Performance \u00b7 VS LY and VS Target',tx,120,'600 28px','#ffffff');
+  text(longDate(S.date),P,184,'800 38px','#86efac');
+  var scope=(S.me.scope?myStores().length+' stores in scope':'All stores')+(S.f.areas.length?' \u00b7 '+S.f.areas.join(', '):'')+(S.f.q||S.f.status!=='all'?' \u00b7 filtered':'')+' \u00b7 '+st.started+' of '+st.n+' reporting';
+  text(fit(scope,'400 22px',W-2*P-270),W-P,182,'400 22px','#cfe1d5','right');
+  // Columns (right edges): sales, vs LY, vs target
+  var C=[640,930,W-P-8];
+  text('AREA',P+8,headH+40,'800 22px',MUTED);
+  ['SALES '+y1,'VS LY','VS TARGET'].forEach(function(t,i){text(t,C[i],headH+40,'800 22px',MUTED,'right')});
+  function cell(v,d,x,y,total){
+    text(v==null?'—':(v*100).toFixed(2)+'%',x,y+52,'800 38px',total?(v!=null&&v>=1?'#86efac':'#ffffff'):v!=null&&v>=1?GREEN:INK,'right');
+    if(d!=null)text(signedPeso(d),x,y+86,'600 23px',total?'#ffffff':d<0?RED:GREEN,'right');
+  }
+  items.concat([st]).forEach(function(o,i){
+    var y=top+i*rowH,total=i===items.length;
+    g.fillStyle=total?DARK:i%2?'#ffffff':'#f6f9f7';g.fillRect(total?0:P-16,y,total?W:W-2*(P-16),rowH);
+    if(!total){g.fillStyle=LINE;g.fillRect(P-16,y+rowH-1,W-2*(P-16),1)}
+    text(fit(o.area,'700 31px',300),P+8,y+52,'700 31px',total?'#ffffff':INK);
+    text(o.started+' of '+o.n+' stores',P+8,y+86,'400 22px',total?'#cfe1d5':MUTED);
+    text(o.started?PESO+Math.round(o.sales).toLocaleString('en-PH'):'—',C[0],y+52,'700 34px',total?'#ffffff':INK,'right');
+    if(o.ly>0)text('LY '+PESO+Math.round(o.ly).toLocaleString('en-PH'),C[0],y+86,'400 22px',total?'#cfe1d5':MUTED,'right');
+    cell(o.index,o.diff,C[1],y,total);cell(o.vt,o.diffTg,C[2],y,total);
+  });
+  var fy=top+(items.length+1)*rowH+40;
+  notes.forEach(function(t,i){text(t,P,fy+i*28,'400 19px',MUTED)});
+  var blob=await new Promise(function(res){cv.toBlob(res,'image/png')});
+  var name='CAMANAVA-Hakot-Day-Area-Performance-'+longDate(S.date)+'.png';
+  var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();
+  setTimeout(function(){URL.revokeObjectURL(a.href);a.remove()},1000);toast('Exported '+name,'success');
 }
 // Stores ranked by day total vs target or vs LY (only stores with that base and at least one saved slot).
 function rankItems(stores,by){
@@ -2519,6 +2590,7 @@ document.addEventListener('click',function(e){
   else if(a==='refresh'){reload('Data refreshed')}
   else if(a==='rank'){S.rankBy=el.getAttribute('data-k');renderDashCharts(filteredStores())}
   else if(a==='gen-update'){genSalesUpdate()}
+  else if(a==='area-png'){exportAreaPng().catch(function(er){toast(er.message||'Export failed','error')})}
   else if(a==='rank-png'){exportRankPng(el.getAttribute('data-k')).catch(function(er){toast(er.message||'Export failed','error')})}
   else if(a==='retry'){reload()}
   else if(a==='refreshUsers'){loadUsers().then(function(){renderApp();toast('Accounts refreshed','info')}).catch(function(er){toast(er.message,'error')})}
