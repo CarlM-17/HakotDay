@@ -1857,7 +1857,7 @@ function renderDashBody(){
   var stores=filteredStores();
   if(!stores.length){el.innerHTML='<div class="card">'+stateBlock('filter','No stores match the selected filters','Try a different area, status, or search term.','<button class="btn" data-act="clear-filters">'+icon('x')+'Clear filters</button>')+'</div>';return}
   var h='<div class="kpis k6" id="kpis" role="region" aria-label="Key figures"></div><div class="grid-charts">';
-  h+='<section class="card chart" id="chRank" aria-labelledby="chRank-t"><div class="card-h"><div><h2 class="card-t" id="chRank-t">Achievement by store</h2><div class="card-s" id="chRank-s"></div></div><div class="seg" role="group" aria-label="Rank stores by"><button class="seg-b" data-act="rank" data-k="target" id="rk-target">VS Target</button><button class="seg-b" data-act="rank" data-k="ly" id="rk-ly">VS LY</button></div></div><div class="card-b"><div class="plot plot-scroll"></div></div><div class="ctip" role="tooltip"></div></section>';
+  h+='<section class="card chart" id="chRank" aria-labelledby="chRank-t"><div class="card-h"><div><h2 class="card-t" id="chRank-t">Achievement by store</h2><div class="card-s" id="chRank-s"></div></div><div class="tools"><div class="seg" role="group" aria-label="Rank stores by"><button class="seg-b" data-act="rank" data-k="target" id="rk-target">VS Target</button><button class="seg-b" data-act="rank" data-k="ly" id="rk-ly">VS LY</button></div><div class="anchor"><button class="btn btn-sm" data-act="menu" data-m="rankpng" aria-haspopup="menu" aria-expanded="false" title="Download the ranking as an image">'+icon('image')+'PNG'+icon('chevD')+'</button><div class="pop pop-r" id="pop-rankpng" role="menu" aria-label="Export ranking as PNG" hidden><div class="pop-label">Export as PNG</div><button class="menu-item" role="menuitem" data-act="rank-png" data-k="target">'+icon('trend')+'VS Target</button><button class="menu-item" role="menuitem" data-act="rank-png" data-k="ly">'+icon('history')+'VS LY</button></div></div></div></div><div class="card-b"><div class="plot plot-scroll"></div></div><div class="ctip" role="tooltip"></div></section>';
   h+='<section class="card chart" id="chRep" aria-labelledby="chRep-t"><div class="card-h"><div><h2 class="card-t" id="chRep-t">Reporting by time slot</h2><div class="card-s">Stores that have encoded each slot</div></div></div><div class="card-b"><div class="plot"></div></div><div class="ctip" role="tooltip"></div></section></div>';
   h+='<section class="card"><div class="card-h toolbar"><div><h2 class="card-t">Store detail</h2><div class="card-s" id="dashCount"></div></div><div class="tools">'+densityBtn()+colsMenu(true)+'</div></div><div id="dashTable"></div></section>';
   el.innerHTML=h;
@@ -1878,6 +1878,69 @@ function renderDashKpis(stores){
   h+=kpi({label:'Reporting',value:started+' / '+n,meter:meterHtml(n?started/n:0,'Stores reporting'),foot:'<span>'+finals+' final submitted</span>'});
   el.innerHTML=h;
 }
+// Stores ranked by day total vs target or vs LY (only stores with that base and at least one saved slot).
+function rankItems(stores,by){
+  var byId=byIdMap(),items=[];
+  stores.forEach(function(s){var r=byId[s.id],l=latest(r),base=by==='target'?r&&r.target:r&&r.ly;if(l&&base>0)items.push({id:s.id,name:s.name,area:s.area,last:l,sales:l.sales,base:base,vs:l.sales/base})});
+  items.sort(function(x,y){return y.vs-x.vs});
+  return items;
+}
+function shortDate(iso){var p=String(iso).split('-');return p.length===3?p[1]+'-'+p[2]+'-'+p[0].slice(2):iso}
+// Crisp PNG of the full ranking, drawn on a 2x canvas (not a screenshot): title, date, every store, overall %.
+async function exportRankPng(by){
+  closeMenus();
+  var stores=filteredStores(),items=rankItems(stores,by),lbl=by==='target'?'VS Target':'VS LY';
+  if(!items.length){toast(by==='target'?'No store has a target and a saved slot yet.':'No store has last year and a saved slot yet.','warning');return}
+  var logo=await new Promise(function(res){var im=new Image();im.onload=function(){res(im)};im.onerror=function(){res(null)};im.src='/favicon-64.png'});
+  var SC=2,W=1200,P=48,rowH=34,headH=196,footH=64,top=headH+34,H=top+items.length*rowH+footH+16;
+  var cv=document.createElement('canvas');cv.width=W*SC;cv.height=H*SC;var g=cv.getContext('2d');g.scale(SC,SC);
+  var F='"Segoe UI",Inter,Roboto,system-ui,sans-serif',INK='#1f2937',MUTED='#6b7280',GRID='#e3e9e5',BAR='#15803d',DARK='#0e2a1b',ZEBRA='#f6f9f7';
+  g.fillStyle='#ffffff';g.fillRect(0,0,W,H);
+  g.fillStyle=DARK;g.fillRect(0,0,W,10);
+  // Title block
+  var tx=P;if(logo){g.drawImage(logo,P,34,68,68);tx=P+86}
+  g.textBaseline='alphabetic';g.textAlign='left';
+  g.fillStyle=INK;g.font='700 34px '+F;g.fillText('CMNV Hakot Day Sales Update',tx,74);
+  g.fillStyle=BAR;g.font='700 24px '+F;g.fillText(shortDate(S.date),tx,104);
+  var sumS=0,sumB=0;items.forEach(function(it){sumS+=it.sales;sumB+=it.base});
+  g.fillStyle=INK;g.font='600 19px '+F;g.fillText('Achievement by store · '+lbl,P,150);
+  var scope=(S.me.scope?myStores().length+' stores in scope':'All stores')+(S.f.areas.length?' · Area: '+S.f.areas.join(', '):'');
+  g.fillStyle=MUTED;g.font='400 14.5px '+F;
+  g.fillText((by==='target'?'Day total ÷ sales target':'Day total ÷ LY full-day sales')+'  ·  Overall '+pct(sumS/sumB)+' ('+cpeso(sumS)+' of '+cpeso(sumB)+')  ·  '+scope,P,176);
+  // Chart geometry
+  var L=P+250,R=W-P-96,pw=R-L,bottom=top+items.length*rowH;
+  var maxV=Math.max(1,items.reduce(function(m,it){return Math.max(m,it.vs)},0))*1.04,step=maxV>2.2?0.5:0.25;
+  function x(v){return L+pw*v/maxV}
+  items.forEach(function(it,i){if(i%2===1){g.fillStyle=ZEBRA;g.fillRect(P,top+i*rowH,W-2*P,rowH)}});
+  g.textAlign='center';
+  for(var v=0;v<=maxV+1e-6;v+=step){
+    var gx=x(v),is100=Math.abs(v-1)<1e-9;
+    g.strokeStyle=is100?'#4b5563':GRID;g.lineWidth=is100?2:1;g.beginPath();g.moveTo(gx,top-6);g.lineTo(gx,bottom);g.stroke();
+    g.fillStyle=is100?INK:MUTED;g.font=(is100?'700 ':'400 ')+'13px '+F;g.fillText(is100?'100% '+(by==='target'?'Target':'LY'):Math.round(v*100)+'%',gx,top-14);
+  }
+  function fit(t,maxW){if(g.measureText(t).width<=maxW)return t;while(t.length>1&&g.measureText(t+'…').width>maxW)t=t.slice(0,-1);return t+'…'}
+  items.forEach(function(it,i){
+    var cy=top+i*rowH+rowH/2,bh=18,x0=x(0),x1=Math.max(x0+3,x(it.vs)),r=Math.min(5,(x1-x0)/2);
+    g.textBaseline='middle';
+    g.textAlign='left';g.fillStyle=MUTED;g.font='600 13px '+F;g.fillText(String(i+1),P+6,cy);
+    g.textAlign='right';g.fillStyle=INK;g.font='400 15px '+F;g.fillText(fit(it.name,L-P-52),L-12,cy);
+    g.fillStyle=BAR;g.beginPath();g.moveTo(x0,cy-bh/2);g.lineTo(x1-r,cy-bh/2);g.quadraticCurveTo(x1,cy-bh/2,x1,cy-bh/2+r);g.lineTo(x1,cy+bh/2-r);g.quadraticCurveTo(x1,cy+bh/2,x1-r,cy+bh/2);g.lineTo(x0,cy+bh/2);g.closePath();g.fill();
+    // Value label on a row-coloured patch so the 100% line never runs through the text.
+    var vt=(it.vs*100).toFixed(1)+'%'+(it.vs>=1?' ✓':'');g.font='700 14px '+F;
+    g.fillStyle=i%2===1?ZEBRA:'#ffffff';g.fillRect(x1+3,cy-11,g.measureText(vt).width+10,22);
+    g.textAlign='left';g.fillStyle=INK;g.fillText(vt,x1+8,cy);
+  });
+  // Footer
+  g.textBaseline='alphabetic';g.textAlign='left';
+  g.strokeStyle=GRID;g.lineWidth=1;g.beginPath();g.moveTo(P,bottom+18);g.lineTo(W-P,bottom+18);g.stroke();
+  var hidden=stores.length-items.length;
+  g.fillStyle=MUTED;g.font='400 13px '+F;
+  g.fillText(items.length+' store'+(items.length===1?'':'s')+' ranked'+(hidden>0?' · '+hidden+' without '+(by==='target'?'a target':'last year')+' or a saved slot not shown':'')+'  ·  Generated '+new Date().toLocaleString('en-PH',{timeZone:'Asia/Manila'})+'  ·  Hakot Day Sales Monitoring',P,bottom+44);
+  var blob=await new Promise(function(res){cv.toBlob(res,'image/png')});
+  var name='CMNV-Hakot-Day-'+(by==='target'?'VS-Target':'VS-LY')+'-'+shortDate(S.date)+'.png';
+  var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();
+  setTimeout(function(){URL.revokeObjectURL(a.href);a.remove()},1000);toast('Exported '+name,'success');
+}
 function renderDashCharts(stores){
   var a=$('chRank'),b=$('chRep');if(!a||!b)return;var byId=byIdMap();
   // Rank by VS Target when any store has a target (unless the user picked VS LY).
@@ -1885,8 +1948,7 @@ function renderDashCharts(stores){
   var by=S.rankBy||(anyTg?'target':'ly');
   ['target','ly'].forEach(function(k){var b2=$('rk-'+k);if(b2)b2.setAttribute('aria-pressed',String(by===k))});
   $('chRank-s').textContent=by==='target'?'Day total as a share of the sales target · ranked':'Day total as a share of LY full-day sales · ranked';
-  var items=[];stores.forEach(function(s){var r=byId[s.id],l=latest(r),base=by==='target'?r&&r.target:r&&r.ly;if(l&&base>0)items.push({id:s.id,name:s.name,area:s.area,last:l,sales:l.sales,base:base,vs:l.sales/base})});
-  items.sort(function(x,y){return y.vs-x.vs});
+  var items=rankItems(stores,by);
   if(items.length)drawRank(a,items,by==='target'?'target':'LY');else a.querySelector('.plot').innerHTML=by==='target'?stateBlock('trend','No target comparison yet','Stores appear here once they have saved a target and at least one time slot.'):stateBlock('trend','No comparison yet','Stores appear here once they have saved last year and at least one time slot.');
   var counts=WINS.map(function(w){return stores.filter(function(s){var r=byId[s.id];return r&&r.w[w.k].sales!==''}).length});
   if(counts.some(function(c){return c>0}))drawReport(b,counts,stores.length);else b.querySelector('.plot').innerHTML=stateBlock('trend','No slots encoded yet','Bars appear as stores encode their time slots.');
@@ -2353,6 +2415,7 @@ document.addEventListener('click',function(e){
   else if(a==='saveWin'){saveWin(el)}
   else if(a==='refresh'){reload('Data refreshed')}
   else if(a==='rank'){S.rankBy=el.getAttribute('data-k');renderDashCharts(filteredStores())}
+  else if(a==='rank-png'){exportRankPng(el.getAttribute('data-k')).catch(function(er){toast(er.message||'Export failed','error')})}
   else if(a==='retry'){reload()}
   else if(a==='refreshUsers'){loadUsers().then(function(){renderApp();toast('Accounts refreshed','info')}).catch(function(er){toast(er.message,'error')})}
   else if(a==='setStatus'){setStatus(el)}
